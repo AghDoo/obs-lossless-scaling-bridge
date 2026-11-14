@@ -1,0 +1,19 @@
+# Build artifacts & local portable toolchain
+build/
+out/
+.tools/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# IDE / OS
+.vs/
+.vscode/
+CMakeUserPresets.json
+.DS_Store
+Thumbs.db
