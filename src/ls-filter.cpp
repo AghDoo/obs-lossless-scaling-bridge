@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr const char *kFilterId = "lossless_scaling_filter";
+constexpr const char *kFilterId = "lossless_scaling_bridge_filter";
 constexpr const char *kDefaultDllPath =
     "E:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
 
@@ -418,7 +418,7 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 			UpdateStatus(f, "Error: " + err);
 			if (err != f->logged_error) {
 				f->logged_error = err;
-				blog(LOG_ERROR, "[obs-lossless-scaling] %s", err.c_str());
+				blog(LOG_ERROR, "[obs-lossless-scaling-bridge] %s", err.c_str());
 			}
 			obs_source_skip_video_filter(f->source);
 			return;
@@ -433,7 +433,7 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		              f->active_cfg.fg_enabled ? "LSFG 3.1" : "Off",
 		              static_cast<int>(f->active_cfg.scaling_type));
 		UpdateStatus(f, status_buf);
-		blog(LOG_INFO, "[obs-lossless-scaling] %s", status_buf);
+		blog(LOG_INFO, "[obs-lossless-scaling-bridge] %s", status_buf);
 	}
 
 	if (!f->texrender) {

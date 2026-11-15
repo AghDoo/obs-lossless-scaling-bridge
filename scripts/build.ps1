@@ -97,7 +97,7 @@ if ($Toolchain -eq "Auto" -or $Toolchain -eq "MSVC") {
     }
 }
 
-$OutDll = Join-Path $BuildDir "obs-lossless-scaling.dll"
+$OutDll = Join-Path $BuildDir "obs-lossless-scaling-bridge.dll"
 $OutTest = Join-Path $BuildDir "test-headless-lsfg.exe"
 $ObsDef = Join-Path $RepoRoot "cmake\obs.def"
 $ObsLib = Join-Path $BuildDir "obs.lib"
@@ -115,7 +115,7 @@ lib /nologo /machine:x64 /def:"$ObsDef" /out:"$ObsLib"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /I"$IncludeDir" /I"$SrcDir" ^
    "$SrcDir\lsfg-bridge.cpp" "$SrcDir\ls-filter.cpp" "$SrcDir\plugin-main.cpp" ^
-   /Fe:"$OutDll" /link /DLL "$ObsLib" d3d11.lib dxgi.lib /IMPLIB:"$BuildDir\obs-lossless-scaling.lib"
+   /Fe:"$OutDll" /link /DLL "$ObsLib" d3d11.lib dxgi.lib /IMPLIB:"$BuildDir\obs-lossless-scaling-bridge.lib"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /I"$IncludeDir" /I"$SrcDir" ^
    "$TestFile" "$SrcDir\lsfg-bridge.cpp" ^
@@ -153,7 +153,7 @@ if errorlevel 1 exit /b 1
         "-I$SrcDir"
     )
 
-    Write-Host "Compiling obs-lossless-scaling.dll..."
+    Write-Host "Compiling obs-lossless-scaling-bridge.dll..."
     & $zig c++ @commonFlags -shared `
         "$SrcDir\lsfg-bridge.cpp" `
         "$SrcDir\ls-filter.cpp" `
@@ -177,20 +177,20 @@ New-Item -ItemType Directory -Force -Path $OutLocaleDir | Out-Null
 Copy-Item -Force -Path (Join-Path $RepoRoot "data\locale\*.ini") -Destination $OutLocaleDir
 
 # Stage drag-and-drop package layouts
-$StagePluginBin = Join-Path $BuildDir "obs-lossless-scaling\bin\64bit"
-$StagePluginLocale = Join-Path $BuildDir "obs-lossless-scaling\data\locale"
+$StagePluginBin = Join-Path $BuildDir "obs-lossless-scaling-bridge\bin\64bit"
+$StagePluginLocale = Join-Path $BuildDir "obs-lossless-scaling-bridge\data\locale"
 New-Item -ItemType Directory -Force -Path $StagePluginBin, $StagePluginLocale | Out-Null
-Copy-Item -Force -Path $OutDll -Destination (Join-Path $StagePluginBin "obs-lossless-scaling.dll")
+Copy-Item -Force -Path $OutDll -Destination (Join-Path $StagePluginBin "obs-lossless-scaling-bridge.dll")
 Copy-Item -Force -Path (Join-Path $RepoRoot "data\locale\*.ini") -Destination $StagePluginLocale
 
 $StageObsBin = Join-Path $BuildDir "obs-studio\obs-plugins\64bit"
-$StageObsLocale = Join-Path $BuildDir "obs-studio\data\obs-plugins\obs-lossless-scaling\locale"
+$StageObsLocale = Join-Path $BuildDir "obs-studio\data\obs-plugins\obs-lossless-scaling-bridge\locale"
 New-Item -ItemType Directory -Force -Path $StageObsBin, $StageObsLocale | Out-Null
-Copy-Item -Force -Path $OutDll -Destination (Join-Path $StageObsBin "obs-lossless-scaling.dll")
+Copy-Item -Force -Path $OutDll -Destination (Join-Path $StageObsBin "obs-lossless-scaling-bridge.dll")
 Copy-Item -Force -Path (Join-Path $RepoRoot "data\locale\*.ini") -Destination $StageObsLocale
 
 Write-Host "Build succeeded:"
 Write-Host "  Plugin DLL          : $OutDll"
 Write-Host "  Test Binary         : $OutTest"
-Write-Host "  Drag -> ProgramData : $(Join-Path $BuildDir 'obs-lossless-scaling')  (into C:\ProgramData\obs-studio\plugins\)"
+Write-Host "  Drag -> ProgramData : $(Join-Path $BuildDir 'obs-lossless-scaling-bridge')  (into C:\ProgramData\obs-studio\plugins\)"
 Write-Host "  Drag -> OBS Root    : $(Join-Path $BuildDir 'obs-studio')  (obs-plugins + data into D:\Program Files\obs-studio\)"

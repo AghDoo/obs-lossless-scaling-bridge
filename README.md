@@ -1,4 +1,4 @@
-# obs-lossless-scaling
+# obs-lossless-scaling-bridge
 
 Headless **Lossless Scaling** (LSFG 3.1 Frame Generation + GPU Upscaling/Sharpening) **Effect Filter** plugin for OBS Studio 33+ (Direct3D 11).
 
@@ -41,9 +41,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
 Outputs in `build\`:
-- `build\obs-lossless-scaling.dll` — OBS Studio Effect Filter plugin
+- `build\obs-lossless-scaling-bridge.dll` — OBS Studio Effect Filter plugin
 - `build\test-headless-lsfg.exe` — Standalone Direct3D 11 headless verification test (tests LSFG 3.1 `23.976 -> 30 FPS` cadence interpolation + `LS1`, `AMD FSR`, and `Anime4K` scaling)
-- `build\obs-lossless-scaling\` — Ready-to-drag bundle for `C:\ProgramData\obs-studio\plugins\`
+- `build\obs-lossless-scaling-bridge\` — Ready-to-drag bundle for `C:\ProgramData\obs-studio\plugins\`
 - `build\obs-studio\` — Ready-to-drag `obs-plugins` + `data` folders for the OBS installation root
 
 ## Install into OBS Studio (Manual Drag & Drop)
@@ -51,19 +51,19 @@ Outputs in `build\`:
 Choose either option:
 
 1. **Per-machine plugins folder (recommended, no admin elevation needed)**:
-   Drag `build\obs-lossless-scaling\` directly into `C:\ProgramData\obs-studio\plugins\`, giving:
-   - `C:\ProgramData\obs-studio\plugins\obs-lossless-scaling\bin\64bit\obs-lossless-scaling.dll`
-   - `C:\ProgramData\obs-studio\plugins\obs-lossless-scaling\data\locale\en-US.ini`
-   - `C:\ProgramData\obs-studio\plugins\obs-lossless-scaling\data\locale\zh-TW.ini`
+   Drag `build\obs-lossless-scaling-bridge\` directly into `C:\ProgramData\obs-studio\plugins\`, giving:
+   - `C:\ProgramData\obs-studio\plugins\obs-lossless-scaling-bridge\bin\64bit\obs-lossless-scaling-bridge.dll`
+   - `C:\ProgramData\obs-studio\plugins\obs-lossless-scaling-bridge\data\locale\en-US.ini`
+   - `C:\ProgramData\obs-studio\plugins\obs-lossless-scaling-bridge\data\locale\zh-TW.ini`
 
 2. **OBS installation directory**:
    Drag `obs-plugins` and `data` from `build\obs-studio\` into `D:\Program Files\obs-studio\` (merge folders), giving:
-   - `D:\Program Files\obs-studio\obs-plugins\64bit\obs-lossless-scaling.dll`
-   - `D:\Program Files\obs-studio\data\obs-plugins\obs-lossless-scaling\locale\en-US.ini`
-   - `D:\Program Files\obs-studio\data\obs-plugins\obs-lossless-scaling\locale\zh-TW.ini`
+   - `D:\Program Files\obs-studio\obs-plugins\64bit\obs-lossless-scaling-bridge.dll`
+   - `D:\Program Files\obs-studio\data\obs-plugins\obs-lossless-scaling-bridge\locale\en-US.ini`
+   - `D:\Program Files\obs-studio\data\obs-plugins\obs-lossless-scaling-bridge\locale\zh-TW.ini`
 
 ## Using in OBS Studio
 
 1. Confirm OBS Settings → **Advanced** → **Video** → **Renderer** is `Direct3D 11` (and Video FPS matches your canvas target, e.g., `30`).
-2. Right-click `GC551G2_TypeA` → **Filters** → **+** under **Effect Filters** → select **Lossless Scaling (LSFG 3.1 / Upscaler)** (`Lossless Scaling (LSFG 3.1 補幀 / 縮放)`).
+2. Right-click `GC551G2_TypeA` → **Filters** → **+** under **Effect Filters** → select **Lossless Scaling Bridge (LSFG 3.1 / Upscaler)** (`Lossless Scaling Bridge (LSFG 3.1 補幀 / 縮放)`).
 3. Verify `Lossless.dll Path`, enable **Frame Generation**, keep **Cadence Mode = Fixed Cadence** and **Source FPS = 23.976** (or configure any upscaler).

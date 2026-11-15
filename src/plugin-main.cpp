@@ -19,7 +19,7 @@ PLUGIN_EXPORT uint32_t obs_module_ver(void) {
 }
 
 PLUGIN_EXPORT const char *obs_module_description(void) {
-	return "Headless Lossless Scaling (LSFG 3.1 Frame Generation + Upscaling) Effect Filter";
+	return "Headless Lossless Scaling Bridge (LSFG 3.1 Frame Generation + Upscaling) Effect Filter";
 }
 
 PLUGIN_EXPORT void obs_module_set_locale(const char *locale) {
@@ -54,11 +54,11 @@ extern "C" const char *obs_module_text(const char *lookup_string) {
 
 PLUGIN_EXPORT bool obs_module_load(void) {
 	register_lossless_scaling_filter();
-	blog(LOG_INFO, "[obs-lossless-scaling] Loaded plugin (LSFG 3.1 + Scaling filters registered)");
+	blog(LOG_INFO, "[obs-lossless-scaling-bridge] Loaded plugin (LSFG 3.1 + Scaling filters registered)");
 	return true;
 }
 
 PLUGIN_EXPORT void obs_module_unload(void) {
 	obs_module_free_locale();
-	blog(LOG_INFO, "[obs-lossless-scaling] Unloaded plugin");
+	blog(LOG_INFO, "[obs-lossless-scaling-bridge] Unloaded plugin");
 }
