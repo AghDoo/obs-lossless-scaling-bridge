@@ -537,7 +537,7 @@ void register_lossless_scaling_filter() {
 	struct obs_source_info info{};
 	info.id = kFilterId;
 	info.type = OBS_SOURCE_TYPE_FILTER;
-	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
+	info.output_flags = OBS_SOURCE_VIDEO;
 	info.get_name = FilterGetName;
 	info.create = FilterCreate;
 	info.destroy = FilterDestroy;

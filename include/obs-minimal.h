@@ -25,10 +25,14 @@ enum obs_source_type {
 	OBS_SOURCE_TYPE_SCENE = 3,
 };
 
-/* Source capability flags */
+/* Source capability flags (from libobs/obs-source.h) */
 #define OBS_SOURCE_VIDEO       (1u << 0)
-#define OBS_SOURCE_CUSTOM_DRAW (1u << 6)
-#define OBS_SOURCE_SRGB        (1u << 12)
+#define OBS_SOURCE_AUDIO       (1u << 1)
+#define OBS_SOURCE_ASYNC       (1u << 2)
+#define OBS_SOURCE_CUSTOM_DRAW (1u << 3)
+#define OBS_SOURCE_INTERACTION (1u << 5)
+#define OBS_SOURCE_COMPOSITE   (1u << 6)
+#define OBS_SOURCE_SRGB        (1u << 15)
 
 /* Graphics formats */
 enum gs_color_format {
