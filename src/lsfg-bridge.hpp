@@ -63,6 +63,7 @@ public:
 
 	bool Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint32_t input_width,
 	               uint32_t input_height, const Config &cfg);
+	void UpdateDynamicConfig(const Config &cfg);
 
 	void Shutdown();
 
@@ -80,6 +81,7 @@ public:
 	const std::string &LastError() const { return last_error_; }
 	uint64_t AnalyzedFrames() const { return analyzed_frames_; }
 	float LastPhaseT() const { return last_phase_t_; }
+	uint32_t LastProbeNonZeroPixels() const { return last_probe_nonzero_pixels_; }
 
 private:
 	struct D3D11StateGuard;
@@ -147,6 +149,7 @@ private:
 	double elapsed_since_new_frame_ = 0.0;
 	double smoothed_src_interval_ = 1.0 / (24000.0 / 1001.0);
 	float last_phase_t_ = 1.0f;
+	uint32_t last_probe_nonzero_pixels_ = 0;
 };
 
 } // namespace lsfg

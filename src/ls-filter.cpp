@@ -51,6 +51,18 @@ uint32_t ComputeScaledDim(uint32_t in_dim, const lsfg::Config &cfg) {
 	return std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(in_dim) * factor)));
 }
 
+bool ConfigsRequireRebuild(const lsfg::Config &a, const lsfg::Config &b) {
+	return a.dll_path != b.dll_path ||
+	       a.fg_enabled != b.fg_enabled ||
+	       a.fg_flow_scale != b.fg_flow_scale ||
+	       a.fg_perf_mode != b.fg_perf_mode ||
+	       a.scaling_type != b.scaling_type ||
+	       a.scaling_subtype != b.scaling_subtype ||
+	       std::abs(a.scale_factor - b.scale_factor) >= 1e-4f ||
+	       a.sharpness != b.sharpness ||
+	       a.anime4k_vrs != b.anime4k_vrs;
+}
+
 bool ConfigsEqual(const lsfg::Config &a, const lsfg::Config &b) {
 	return a.dll_path == b.dll_path &&
 	       a.fg_enabled == b.fg_enabled &&
@@ -128,6 +140,7 @@ struct FilterData {
 
 	float last_dt = 1.0f / 30.0f;
 	uint64_t rendered_frames = 0;
+	bool processed_frame = false;
 };
 
 void UpdateStatus(FilterData *f, const std::string &msg) {
@@ -234,7 +247,7 @@ uint32_t FilterGetWidth(void *data) {
 	auto *f = static_cast<FilterData *>(data);
 	obs_source_t *target = obs_filter_get_target(f->source);
 	if (!target) return 0;
-	const uint32_t in_w = obs_source_get_width(target);
+	const uint32_t in_w = obs_source_get_base_width(target);
 	std::lock_guard<std::mutex> lock(f->state_mutex);
 	return ComputeScaledDim(in_w, f->pending_cfg);
 }
@@ -243,7 +256,7 @@ uint32_t FilterGetHeight(void *data) {
 	auto *f = static_cast<FilterData *>(data);
 	obs_source_t *target = obs_filter_get_target(f->source);
 	if (!target) return 0;
-	const uint32_t in_h = obs_source_get_height(target);
+	const uint32_t in_h = obs_source_get_base_height(target);
 	std::lock_guard<std::mutex> lock(f->state_mutex);
 	return ComputeScaledDim(in_h, f->pending_cfg);
 }
@@ -339,6 +352,7 @@ void FilterVideoTick(void *data, float seconds) {
 	if (seconds > 0.0f && seconds < 1.0f) {
 		f->last_dt = seconds;
 	}
+	f->processed_frame = false;
 }
 
 void FilterVideoRender(void *data, gs_effect_t *) {
@@ -350,22 +364,25 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		return;
 	}
 
-	const uint32_t cx = obs_source_get_width(target);
-	const uint32_t cy = obs_source_get_height(target);
+	const uint32_t cx = obs_source_get_base_width(target);
+	const uint32_t cy = obs_source_get_base_height(target);
 	if (cx == 0 || cy == 0) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
 	lsfg::Config next_cfg{};
-	bool need_reconfig = false;
+	bool need_rebuild = false;
+	bool need_dynamic = false;
 	{
 		std::lock_guard<std::mutex> lock(f->state_mutex);
 		if (f->dirty_config) {
 			next_cfg = f->pending_cfg;
 			f->dirty_config = false;
-			if (!ConfigsEqual(next_cfg, f->active_cfg) || f->config_failed) {
-				need_reconfig = true;
+			if (ConfigsRequireRebuild(next_cfg, f->active_cfg) || f->config_failed) {
+				need_rebuild = true;
+			} else if (!ConfigsEqual(next_cfg, f->active_cfg)) {
+				need_dynamic = true;
 			}
 		} else {
 			next_cfg = f->active_cfg;
@@ -373,10 +390,11 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 	}
 
 	if (!next_cfg.fg_enabled && next_cfg.scaling_type == lsfg::ScalingType::Off) {
-		if (need_reconfig) {
+		if (need_rebuild || need_dynamic) {
 			f->bridge.Shutdown();
 			f->active_cfg = next_cfg;
 			f->config_failed = false;
+			f->processed_frame = false;
 			UpdateStatus(f, "Bypassed (Frame Generation and Scaling are both Off)");
 		}
 		obs_source_skip_video_filter(f->source);
@@ -396,7 +414,7 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		}
 		f->d3d_device = dev;
 		dev->GetImmediateContext(&f->d3d_ctx);
-		need_reconfig = true;
+		need_rebuild = true;
 	}
 	if (!f->d3d_ctx) {
 		UpdateStatus(f, "Error: Failed to acquire D3D11 immediate context");
@@ -404,8 +422,8 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		return;
 	}
 
-	if (need_reconfig || !f->bridge.IsReady() || f->configured_in_w != cx || f->configured_in_h != cy) {
-		if (f->config_failed && !need_reconfig && f->configured_in_w == cx && f->configured_in_h == cy) {
+	if (need_rebuild || !f->bridge.IsReady() || f->configured_in_w != cx || f->configured_in_h != cy) {
+		if (f->config_failed && !need_rebuild && f->configured_in_w == cx && f->configured_in_h == cy) {
 			obs_source_skip_video_filter(f->source);
 			return;
 		}
@@ -425,6 +443,8 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		}
 		f->config_failed = false;
 		f->logged_error.clear();
+		f->rendered_frames = 0;
+		f->processed_frame = false;
 
 		char status_buf[256];
 		std::snprintf(status_buf, sizeof(status_buf),
@@ -434,6 +454,9 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		              static_cast<int>(f->active_cfg.scaling_type));
 		UpdateStatus(f, status_buf);
 		blog(LOG_INFO, "[obs-lossless-scaling-bridge] %s", status_buf);
+	} else if (need_dynamic) {
+		f->bridge.UpdateDynamicConfig(next_cfg);
+		f->active_cfg = next_cfg;
 	}
 
 	if (!f->texrender) {
@@ -442,6 +465,7 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 			obs_source_skip_video_filter(f->source);
 			return;
 		}
+		f->processed_frame = false;
 	}
 
 	const uint32_t out_w = f->bridge.OutputWidth();
@@ -458,64 +482,84 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		}
 		f->out_tex_w = out_w;
 		f->out_tex_h = out_h;
+		f->processed_frame = false;
 	}
 
-	gs_texrender_reset(f->texrender);
-	if (!gs_texrender_begin(f->texrender, cx, cy)) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
+	if (!f->processed_frame) {
+		gs_texrender_reset(f->texrender);
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		bool captured = false;
+		if (gs_texrender_begin(f->texrender, cx, cy)) {
+			struct vec4 clear_color{};
+			gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+			gs_ortho(0.0f, static_cast<float>(cx), 0.0f, static_cast<float>(cy), -100.0f, 100.0f);
 
-	ID3D11RenderTargetView *rtv = nullptr;
-	f->d3d_ctx->OMGetRenderTargets(1, &rtv, nullptr);
-	if (rtv) {
-		const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-		f->d3d_ctx->ClearRenderTargetView(rtv, zero);
-		rtv->Release();
-	}
+			const uint32_t flags = obs_source_get_output_flags(target);
+			const bool custom_draw = (flags & OBS_SOURCE_CUSTOM_DRAW) != 0;
+			const bool async = (flags & OBS_SOURCE_ASYNC) != 0;
+			if (target == parent && !custom_draw && !async) {
+				obs_source_default_render(target);
+			} else {
+				obs_source_video_render(target);
+			}
 
-	gs_ortho(0.0f, static_cast<float>(cx), 0.0f, static_cast<float>(cy), -100.0f, 100.0f);
-	gs_matrix_push();
-	gs_matrix_identity();
-	obs_source_video_render(target);
-	gs_matrix_pop();
-	gs_texrender_end(f->texrender);
+			gs_texrender_end(f->texrender);
+			captured = true;
+		}
+		gs_blend_state_pop();
 
-	gs_texture_t *src_gs_tex = gs_texrender_get_texture(f->texrender);
-	auto *src_d3d = src_gs_tex ? reinterpret_cast<ID3D11Texture2D *>(gs_texture_get_obj(src_gs_tex)) : nullptr;
-	if (!src_d3d) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
+		if (!captured) {
+			obs_source_skip_video_filter(f->source);
+			return;
+		}
 
-	double canvas_fps = 30.0;
-	struct obs_video_info ovi{};
-	if (obs_get_video_info(&ovi) && ovi.fps_den > 0 && ovi.fps_num > 0) {
-		canvas_fps = static_cast<double>(ovi.fps_num) / static_cast<double>(ovi.fps_den);
-	}
+		gs_texture_t *src_gs_tex = gs_texrender_get_texture(f->texrender);
+		auto *src_d3d = src_gs_tex ? reinterpret_cast<ID3D11Texture2D *>(gs_texture_get_obj(src_gs_tex)) : nullptr;
+		if (!src_d3d) {
+			obs_source_skip_video_filter(f->source);
+			return;
+		}
 
-	ID3D11Texture2D *ls_out = nullptr;
-	if (!f->bridge.ProcessTick(src_d3d, f->last_dt, canvas_fps, &ls_out) || !ls_out) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
+		double canvas_fps = 30.0;
+		struct obs_video_info ovi{};
+		if (obs_get_video_info(&ovi) && ovi.fps_den > 0 && ovi.fps_num > 0) {
+			canvas_fps = static_cast<double>(ovi.fps_num) / static_cast<double>(ovi.fps_den);
+		}
 
-	auto *out_d3d = reinterpret_cast<ID3D11Texture2D *>(gs_texture_get_obj(f->out_gs_tex));
-	if (!out_d3d) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-	f->d3d_ctx->CopyResource(out_d3d, ls_out);
+		ID3D11Texture2D *ls_out = nullptr;
+		if (!f->bridge.ProcessTick(src_d3d, f->last_dt, canvas_fps, &ls_out) || !ls_out) {
+			obs_source_skip_video_filter(f->source);
+			return;
+		}
 
-	++f->rendered_frames;
-	if ((f->rendered_frames % 60) == 1) {
-		char status_buf[256];
-		std::snprintf(status_buf, sizeof(status_buf),
-		              "Running (%ux%u -> %ux%u | Source frames: %llu | Canvas %.2f FPS | Last t=%.2f)",
-		              cx, cy, out_w, out_h,
-		              static_cast<unsigned long long>(f->bridge.AnalyzedFrames()),
-		              canvas_fps, f->bridge.LastPhaseT());
-		UpdateStatus(f, status_buf);
+		auto *out_d3d = reinterpret_cast<ID3D11Texture2D *>(gs_texture_get_obj(f->out_gs_tex));
+		if (!out_d3d) {
+			obs_source_skip_video_filter(f->source);
+			return;
+		}
+		f->d3d_ctx->CopyResource(out_d3d, ls_out);
+		f->processed_frame = true;
+
+		++f->rendered_frames;
+		if (f->rendered_frames == 1 || f->rendered_frames == 5) {
+			blog(LOG_INFO,
+			     "[obs-lossless-scaling-bridge] Frame %llu: in=%ux%u out=%ux%u probe_nonzero=%u/%u analyzed=%llu t=%.2f",
+			     static_cast<unsigned long long>(f->rendered_frames),
+			     cx, cy, out_w, out_h,
+			     f->bridge.LastProbeNonZeroPixels(), cx * 4u,
+			     static_cast<unsigned long long>(f->bridge.AnalyzedFrames()),
+			     f->bridge.LastPhaseT());
+		}
+		if ((f->rendered_frames % 60) == 1) {
+			char status_buf[256];
+			std::snprintf(status_buf, sizeof(status_buf),
+			              "Running (%ux%u -> %ux%u | Source frames: %llu | Canvas %.2f FPS | Last t=%.2f)",
+			              cx, cy, out_w, out_h,
+			              static_cast<unsigned long long>(f->bridge.AnalyzedFrames()),
+			              canvas_fps, f->bridge.LastPhaseT());
+			UpdateStatus(f, status_buf);
+		}
 	}
 
 	gs_effect_t *default_fx = obs_get_base_effect(OBS_EFFECT_DEFAULT);
@@ -524,11 +568,22 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		return;
 	}
 
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(true);
+
 	gs_eparam_t *image = gs_effect_get_param_by_name(default_fx, "image");
-	gs_effect_set_texture(image, f->out_gs_tex);
+	if (image) {
+		gs_effect_set_texture_srgb(image, f->out_gs_tex);
+	}
+	gs_eparam_t *multiplier = gs_effect_get_param_by_name(default_fx, "multiplier");
+	if (multiplier) {
+		gs_effect_set_float(multiplier, 1.0f);
+	}
 	while (gs_effect_loop(default_fx, "Draw")) {
 		gs_draw_sprite(f->out_gs_tex, 0, out_w, out_h);
 	}
+
+	gs_enable_framebuffer_srgb(prev_srgb);
 }
 
 } // namespace

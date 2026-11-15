@@ -541,6 +541,7 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 	elapsed_since_new_frame_ = 0.0;
 	smoothed_src_interval_ = 1.0 / std::max(1.0, cfg_.source_fps);
 	last_phase_t_ = 1.0f;
+	last_probe_nonzero_pixels_ = 0;
 
 	if (!cfg_.fg_enabled && cfg_.scaling_type == ScalingType::Off) {
 		ready_ = true;
@@ -564,6 +565,16 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 
 	ready_ = true;
 	return true;
+}
+
+void Bridge::UpdateDynamicConfig(const Config &cfg) {
+	const bool mode_changed = (cfg_.cadence_mode != cfg.cadence_mode);
+	cfg_.cadence_mode = cfg.cadence_mode;
+	cfg_.source_fps = std::clamp(cfg.source_fps, 1.0, 240.0);
+	cfg_.timestamp_tolerance = std::clamp(cfg.timestamp_tolerance, 0.01f, 0.50f);
+	if (mode_changed && fn_apply_settings_) {
+		ApplyGlobalSettings();
+	}
 }
 
 bool Bridge::DetectNewSourceFrame(ID3D11Texture2D *src_tex) {
@@ -620,6 +631,15 @@ bool Bridge::DetectNewSourceFrame(ID3D11Texture2D *src_tex) {
 	}
 
 	context_->Unmap(probe_staging_tex_, 0);
+
+	uint32_t nonzero_pixels = 0;
+	for (size_t idx = 0; idx + 3 < prev_probe_bytes_.size(); idx += 4) {
+		if ((prev_probe_bytes_[idx] | prev_probe_bytes_[idx + 1] | prev_probe_bytes_[idx + 2]) != 0) {
+			++nonzero_pixels;
+		}
+	}
+	last_probe_nonzero_pixels_ = nonzero_pixels;
+
 	return changed;
 }
 

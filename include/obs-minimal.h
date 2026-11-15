@@ -94,6 +94,29 @@ enum obs_allow_direct_render {
 	OBS_ALLOW_DIRECT_RENDERING = 1,
 };
 
+#define GS_CLEAR_COLOR (1u << 0)
+
+enum gs_blend_type {
+	GS_BLEND_ZERO = 0,
+	GS_BLEND_ONE = 1,
+	GS_BLEND_SRCCOLOR = 2,
+	GS_BLEND_INVSRCCOLOR = 3,
+	GS_BLEND_SRCALPHA = 4,
+	GS_BLEND_INVSRCALPHA = 5,
+	GS_BLEND_DSTCOLOR = 6,
+	GS_BLEND_INVDSTCOLOR = 7,
+	GS_BLEND_DSTALPHA = 8,
+	GS_BLEND_INVDSTALPHA = 9,
+	GS_BLEND_SRCALPHASAT = 10,
+};
+
+struct vec4 {
+	float x;
+	float y;
+	float z;
+	float w;
+};
+
 enum obs_combo_type {
 	OBS_COMBO_TYPE_INVALID = 0,
 	OBS_COMBO_TYPE_EDITABLE = 1,
@@ -258,7 +281,11 @@ obs_source_t *obs_filter_get_target(const obs_source_t *filter);
 
 uint32_t obs_source_get_width(const obs_source_t *source);
 uint32_t obs_source_get_height(const obs_source_t *source);
+uint32_t obs_source_get_base_width(const obs_source_t *source);
+uint32_t obs_source_get_base_height(const obs_source_t *source);
+uint32_t obs_source_get_output_flags(const obs_source_t *source);
 void obs_source_video_render(obs_source_t *source);
+void obs_source_default_render(obs_source_t *source);
 void obs_source_skip_video_filter(obs_source_t *filter);
 bool obs_source_process_filter_begin(obs_source_t *filter, enum gs_color_format format,
                                      enum obs_allow_direct_render allow_direct);
@@ -288,9 +315,12 @@ void *gs_texture_get_obj(gs_texture_t *tex);
 
 gs_eparam_t *gs_effect_get_param_by_name(const gs_effect_t *effect, const char *name);
 void gs_effect_set_texture(gs_eparam_t *param, gs_texture_t *val);
+void gs_effect_set_texture_srgb(gs_eparam_t *param, gs_texture_t *val);
+void gs_effect_set_float(gs_eparam_t *param, float val);
 bool gs_effect_loop(gs_effect_t *effect, const char *name);
 void gs_draw_sprite(gs_texture_t *tex, uint32_t flip, uint32_t width, uint32_t height);
 
+void gs_clear(uint32_t clear_flags, const struct vec4 *color, float depth, uint8_t stencil);
 void gs_ortho(float left, float right, float top, float bottom, float znear, float zfar);
 void gs_matrix_push(void);
 void gs_matrix_pop(void);
@@ -300,7 +330,10 @@ void gs_viewport_pop(void);
 void gs_set_viewport(int x, int y, int width, int height);
 void gs_blend_state_push(void);
 void gs_blend_state_pop(void);
+void gs_blend_function(enum gs_blend_type src, enum gs_blend_type dest);
 void gs_enable_blending(bool enable);
+bool gs_framebuffer_srgb_enabled(void);
+void gs_enable_framebuffer_srgb(bool enable);
 
 const char *obs_data_get_string(obs_data_t *data, const char *name);
 bool obs_data_get_bool(obs_data_t *data, const char *name);
