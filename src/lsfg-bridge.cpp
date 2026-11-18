@@ -340,6 +340,7 @@ void Bridge::ApplyGlobalSettings() {
 	const int fg_size = cfg_.fg_perf_mode ? 1 : 0;
 	const int fg_mode = (cfg_.cadence_mode == CadenceMode::AdaptiveTimestamp) ? 1 : 0;
 	const float fg_target = (cfg_.target_fps > 0.0) ? static_cast<float>(cfg_.target_fps) : 60.0f;
+	const float fg_mult = (cfg_.fg_multiplier >= 2) ? static_cast<float>(std::clamp(cfg_.fg_multiplier, 2, 20)) : 2.0f;
 
 	apply(
 	    /*scalingMode=*/1, // Custom
@@ -353,7 +354,7 @@ void Bridge::ApplyGlobalSettings() {
 	    /*frameGenerationType=*/fg_type,
 	    /*frameGenerationSize=*/fg_size,
 	    /*frameGenerationMode=*/fg_mode,
-	    /*frameGenerationMultiplier=*/2.0f,
+	    /*frameGenerationMultiplier=*/fg_mult,
 	    /*frameGenerationTarget=*/fg_target,
 	    /*frameGenerationFlowScale=*/std::clamp(cfg_.fg_flow_scale, 25, 100),
 	    /*clipCursor=*/false,
@@ -519,6 +520,9 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 	normalized.target_fps = (normalized.target_fps > 0.0)
 	                            ? std::clamp(normalized.target_fps, 1.0, 240.0)
 	                            : 0.0;
+	if (normalized.fg_multiplier != 0) {
+		normalized.fg_multiplier = std::clamp(normalized.fg_multiplier, 2, 20);
+	}
 	normalized.fg_flow_scale = std::clamp(normalized.fg_flow_scale, 25, 100);
 	normalized.sharpness = std::clamp(normalized.sharpness, 1, 10);
 	normalized.scale_factor = std::clamp(normalized.scale_factor, 1.0f, 4.0f);
@@ -547,6 +551,10 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 	smoothed_src_interval_ = 1.0 / std::max(1.0, cfg_.source_fps);
 	target_frame_accum_ = 0.0;
 	new_source_since_last_render_ = false;
+	fixed_step_index_ = 0;
+	snap_to_latest_ = false;
+	prev_was_extreme_luma_ = false;
+	prev_avg_luma_ = -1;
 	last_phase_t_ = 1.0f;
 	last_probe_nonzero_pixels_ = 0;
 
@@ -576,17 +584,21 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 
 void Bridge::UpdateDynamicConfig(const Config &cfg) {
 	const double norm_target = (cfg.target_fps > 0.0) ? std::clamp(cfg.target_fps, 1.0, 240.0) : 0.0;
+	const int32_t norm_mult = (cfg.fg_multiplier != 0) ? std::clamp(cfg.fg_multiplier, 2, 20) : 0;
 	const bool mode_changed = (cfg_.cadence_mode != cfg.cadence_mode);
 	const bool target_changed = (std::abs(cfg_.target_fps - norm_target) >= 1e-4);
+	const bool mult_changed = (cfg_.fg_multiplier != norm_mult);
 	cfg_.cadence_mode = cfg.cadence_mode;
 	cfg_.source_fps = std::clamp(cfg.source_fps, 1.0, 240.0);
 	cfg_.target_fps = norm_target;
+	cfg_.fg_multiplier = norm_mult;
 	cfg_.timestamp_tolerance = std::clamp(cfg.timestamp_tolerance, 0.01f, 0.50f);
-	if (target_changed) {
+	if (mode_changed || target_changed || mult_changed) {
 		target_frame_accum_ = 0.0;
-	}
-	if ((mode_changed || target_changed) && fn_apply_settings_) {
-		ApplyGlobalSettings();
+		fixed_step_index_ = 0;
+		if (fn_apply_settings_) {
+			ApplyGlobalSettings();
+		}
 	}
 }
 
@@ -620,14 +632,31 @@ bool Bridge::DetectNewSourceFrame(ID3D11Texture2D *src_tex) {
 
 	const size_t row_bytes = static_cast<size_t>(w) * 4;
 	const size_t total_bytes = row_bytes * 4;
+	const uint32_t total_pixels = w * 4u;
 	bool changed = false;
+
+	uint32_t nonzero_pixels = 0;
+	uint32_t diff_pixels = 0;
+	uint32_t near_black_pixels = 0;
+	uint32_t near_white_pixels = 0;
+	uint64_t luma_sum = 0;
 
 	if (!has_probe_baseline_ || prev_probe_bytes_.size() != total_bytes) {
 		prev_probe_bytes_.resize(total_bytes);
 		for (uint32_t i = 0; i < 4; ++i) {
 			const auto *src_row =
 			    reinterpret_cast<const uint8_t *>(mapped.pData) + static_cast<size_t>(i) * mapped.RowPitch;
-			std::memcpy(prev_probe_bytes_.data() + static_cast<size_t>(i) * row_bytes, src_row, row_bytes);
+			uint8_t *dst_row = prev_probe_bytes_.data() + static_cast<size_t>(i) * row_bytes;
+			std::memcpy(dst_row, src_row, row_bytes);
+			for (uint32_t x = 0; x < w; ++x) {
+				const uint8_t r = src_row[x * 4 + 0];
+				const uint8_t g = src_row[x * 4 + 1];
+				const uint8_t b = src_row[x * 4 + 2];
+				if ((r | g | b) != 0) ++nonzero_pixels;
+				if (r <= 12 && g <= 12 && b <= 12) ++near_black_pixels;
+				if (r >= 243 && g >= 243 && b >= 243) ++near_white_pixels;
+				luma_sum += (static_cast<uint32_t>(r) + 2u * static_cast<uint32_t>(g) + static_cast<uint32_t>(b)) >> 2;
+			}
 		}
 		has_probe_baseline_ = true;
 		changed = true;
@@ -636,22 +665,55 @@ bool Bridge::DetectNewSourceFrame(ID3D11Texture2D *src_tex) {
 			const auto *src_row =
 			    reinterpret_cast<const uint8_t *>(mapped.pData) + static_cast<size_t>(i) * mapped.RowPitch;
 			uint8_t *dst_row = prev_probe_bytes_.data() + static_cast<size_t>(i) * row_bytes;
-			if (std::memcmp(dst_row, src_row, row_bytes) != 0) {
+			const bool row_changed = (std::memcmp(dst_row, src_row, row_bytes) != 0);
+			if (row_changed) {
 				changed = true;
+			}
+			for (uint32_t x = 0; x < w; ++x) {
+				const int r = src_row[x * 4 + 0];
+				const int g = src_row[x * 4 + 1];
+				const int b = src_row[x * 4 + 2];
+				if ((r | g | b) != 0) ++nonzero_pixels;
+				if (r <= 12 && g <= 12 && b <= 12) ++near_black_pixels;
+				if (r >= 243 && g >= 243 && b >= 243) ++near_white_pixels;
+				luma_sum += static_cast<uint32_t>((r + 2 * g + b) >> 2);
+				if (row_changed) {
+					const int pr = dst_row[x * 4 + 0];
+					const int pg = dst_row[x * 4 + 1];
+					const int pb = dst_row[x * 4 + 2];
+					if (std::abs(r - pr) + std::abs(g - pg) + std::abs(b - pb) > 96) {
+						++diff_pixels;
+					}
+				}
+			}
+			if (row_changed) {
 				std::memcpy(dst_row, src_row, row_bytes);
 			}
 		}
 	}
 
 	context_->Unmap(probe_staging_tex_, 0);
-
-	uint32_t nonzero_pixels = 0;
-	for (size_t idx = 0; idx + 3 < prev_probe_bytes_.size(); idx += 4) {
-		if ((prev_probe_bytes_[idx] | prev_probe_bytes_[idx + 1] | prev_probe_bytes_[idx + 2]) != 0) {
-			++nonzero_pixels;
-		}
-	}
 	last_probe_nonzero_pixels_ = nonzero_pixels;
+
+	if (changed) {
+		const int32_t cur_avg_luma =
+		    (total_pixels > 0) ? static_cast<int32_t>(luma_sum / total_pixels) : 0;
+		const bool cur_extreme_luma =
+		    (total_pixels > 0) &&
+		    ((static_cast<uint64_t>(near_black_pixels) * 100u >= static_cast<uint64_t>(total_pixels) * 92u) ||
+		     (static_cast<uint64_t>(near_white_pixels) * 100u >= static_cast<uint64_t>(total_pixels) * 92u));
+		const bool large_area_diff =
+		    (total_pixels > 0) &&
+		    (static_cast<uint64_t>(diff_pixels) * 100u >= static_cast<uint64_t>(total_pixels) * 65u);
+		const bool large_luma_jump =
+		    (prev_avg_luma_ >= 0) && (std::abs(cur_avg_luma - prev_avg_luma_) >= 45);
+		const bool extreme_luma_transition = cur_extreme_luma || prev_was_extreme_luma_;
+
+		snap_to_latest_ =
+		    (analyzed_frames_ == 0) || large_area_diff || large_luma_jump || extreme_luma_transition;
+		prev_avg_luma_ = cur_avg_luma;
+		prev_was_extreme_luma_ = cur_extreme_luma;
+	}
 
 	return changed;
 }
@@ -766,11 +828,16 @@ bool Bridge::ProcessTick(ID3D11Texture2D *src_tex, float dt_seconds, double canv
 
 	const bool is_new = DetectNewSourceFrame(src_tex);
 	if (is_new) {
-		if (analyzed_frames_ > 0 && elapsed_since_new_frame_ > 0.005) {
+		const bool was_long_pause = (elapsed_since_new_frame_ > 0.10);
+		if (analyzed_frames_ > 0 && elapsed_since_new_frame_ >= 0.005 && !was_long_pause) {
 			smoothed_src_interval_ = 0.85 * smoothed_src_interval_ + 0.15 * elapsed_since_new_frame_;
+		}
+		if (was_long_pause) {
+			snap_to_latest_ = true;
 		}
 		elapsed_since_new_frame_ = 0.0;
 		duplicate_streak_ = 0;
+		fixed_step_index_ = 0;
 		PushFrame(src_tex);
 		new_source_since_last_render_ = true;
 	} else {
@@ -778,7 +845,10 @@ bool Bridge::ProcessTick(ID3D11Texture2D *src_tex, float dt_seconds, double canv
 		++duplicate_streak_;
 	}
 
-	if (effective_target_fps < safe_canvas_fps * 0.98 && analyzed_frames_ > 1) {
+	if (cfg_.cadence_mode == CadenceMode::AdaptiveTimestamp &&
+	    effective_target_fps < safe_canvas_fps * 0.98 &&
+	    analyzed_frames_ > 1 &&
+	    !snap_to_latest_) {
 		target_frame_accum_ += safe_dt * effective_target_fps;
 		if (target_frame_accum_ < 1.0) {
 			*out_tex = output_tex_;
@@ -791,37 +861,47 @@ bool Bridge::ProcessTick(ID3D11Texture2D *src_tex, float dt_seconds, double canv
 	new_source_since_last_render_ = false;
 
 	float phase_t = 1.0f;
-	if (cfg_.cadence_mode == CadenceMode::FixedCadence) {
-		const double ratio = std::clamp(cfg_.source_fps / effective_target_fps, 0.05, 1.0);
-		if (analyzed_frames_ < 2) {
-			cadence_phase_ = 0.0;
-			phase_t = 1.0f;
-		} else if (step_has_new) {
-			const double next_phase = cadence_phase_ + ratio;
-			if (next_phase >= 1.0) {
-				cadence_phase_ = std::fmod(next_phase, 1.0);
-			} else {
-				// Early source frame due to capture jitter: start cleanly at 0.0 of new pair
-				cadence_phase_ = 0.0;
+	if (analyzed_frames_ < 2 || snap_to_latest_) {
+		cadence_phase_ = 0.0;
+		phase_t = 1.0f;
+	} else if (cfg_.cadence_mode == CadenceMode::FixedCadence) {
+		if (cfg_.fg_multiplier >= 2) {
+			const uint32_t mult = static_cast<uint32_t>(std::clamp(cfg_.fg_multiplier, 2, 20));
+			if (step_has_new) {
+				fixed_step_index_ = 1;
+			} else if (fixed_step_index_ < mult) {
+				++fixed_step_index_;
 			}
-			phase_t = static_cast<float>(cadence_phase_);
-		} else if (duplicate_streak_ <= 1) {
-			const double next_phase = cadence_phase_ + ratio;
-			if (next_phase < 1.0) {
-				cadence_phase_ = next_phase;
+			phase_t = static_cast<float>(std::min(fixed_step_index_, mult)) / static_cast<float>(mult);
+		} else {
+			const double ratio = std::clamp(cfg_.source_fps / effective_target_fps, 0.05, 1.0);
+			if (step_has_new) {
+				const double next_phase = cadence_phase_ + ratio;
+				if (next_phase >= 1.0) {
+					cadence_phase_ = std::fmod(next_phase, 1.0);
+				} else {
+					// Early source frame due to capture jitter: start cleanly at 0.0 of new pair
+					cadence_phase_ = 0.0;
+				}
 				phase_t = static_cast<float>(cadence_phase_);
+			} else if (duplicate_streak_ <= 1) {
+				const double next_phase = cadence_phase_ + ratio;
+				if (next_phase < 1.0) {
+					cadence_phase_ = next_phase;
+					phase_t = static_cast<float>(cadence_phase_);
+				} else {
+					// Late source frame by 1 tick: hold near end of current pair until next PushFrame
+					cadence_phase_ = 0.99;
+					phase_t = 1.0f;
+				}
 			} else {
-				// Late source frame by 1 tick: hold near end of current pair until next PushFrame
-				cadence_phase_ = 0.99;
+				// Static scene (>1 duplicate tick): hold latest frame cleanly to avoid static wobble
+				cadence_phase_ = 0.0;
 				phase_t = 1.0f;
 			}
-		} else {
-			// Static scene (>1 duplicate tick): hold latest frame cleanly to avoid static wobble
-			cadence_phase_ = 0.0;
-			phase_t = 1.0f;
 		}
 	} else {
-		const double interval = std::max(0.005, smoothed_src_interval_);
+		const double interval = std::clamp(smoothed_src_interval_, 0.005, 0.10);
 		phase_t = static_cast<float>(std::clamp(elapsed_since_new_frame_ / interval, 0.0, 1.0));
 	}
 

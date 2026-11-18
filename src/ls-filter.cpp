@@ -21,6 +21,7 @@ constexpr const char *kPropDllPath = "dll_path";
 constexpr const char *kPropFgGroup = "fg_group";
 constexpr const char *kPropFgEnabled = "fg_enabled";
 constexpr const char *kPropCadenceMode = "cadence_mode";
+constexpr const char *kPropFgMultiplier = "fg_multiplier";
 constexpr const char *kPropTargetFpsMode = "target_fps_mode";
 constexpr const char *kPropTargetFps = "target_fps";
 constexpr const char *kPropSourceFps = "source_fps";
@@ -71,6 +72,7 @@ bool ConfigsEqual(const lsfg::Config &a, const lsfg::Config &b) {
 	       a.cadence_mode == b.cadence_mode &&
 	       std::abs(a.source_fps - b.source_fps) < 1e-4 &&
 	       std::abs(a.target_fps - b.target_fps) < 1e-4 &&
+	       a.fg_multiplier == b.fg_multiplier &&
 	       a.fg_flow_scale == b.fg_flow_scale &&
 	       a.fg_perf_mode == b.fg_perf_mode &&
 	       std::abs(a.timestamp_tolerance - b.timestamp_tolerance) < 1e-4f &&
@@ -90,6 +92,7 @@ lsfg::Config ParseSettings(obs_data_t *settings) {
 	                       ? lsfg::CadenceMode::AdaptiveTimestamp
 	                       : lsfg::CadenceMode::FixedCadence;
 	cfg.source_fps = std::clamp(obs_data_get_double(settings, kPropSourceFps), 1.0, 240.0);
+	cfg.fg_multiplier = std::clamp(static_cast<int32_t>(obs_data_get_int(settings, kPropFgMultiplier)), 2, 20);
 	const long long target_mode = obs_data_get_int(settings, kPropTargetFpsMode);
 	if (target_mode == 0) {
 		cfg.target_fps = 0.0;
@@ -167,11 +170,12 @@ bool OnPropertiesModified(obs_properties_t *props, obs_property_t *, obs_data_t 
 	const auto scaling = static_cast<lsfg::ScalingType>(std::clamp(st, 0, 10));
 
 	if (auto *p = obs_properties_get(props, kPropCadenceMode)) obs_property_set_visible(p, fg_on);
-	if (auto *p = obs_properties_get(props, kPropTargetFpsMode)) obs_property_set_visible(p, fg_on);
+	if (auto *p = obs_properties_get(props, kPropFgMultiplier)) obs_property_set_visible(p, fg_on && !adaptive);
+	if (auto *p = obs_properties_get(props, kPropTargetFpsMode)) obs_property_set_visible(p, fg_on && adaptive);
 	if (auto *p = obs_properties_get(props, kPropTargetFps)) {
-		obs_property_set_visible(p, fg_on && (target_mode < 0));
+		obs_property_set_visible(p, fg_on && adaptive && (target_mode < 0));
 	}
-	if (auto *p = obs_properties_get(props, kPropSourceFps)) obs_property_set_visible(p, fg_on && !adaptive);
+	if (auto *p = obs_properties_get(props, kPropSourceFps)) obs_property_set_visible(p, false);
 	if (auto *p = obs_properties_get(props, kPropFlowScale)) obs_property_set_visible(p, fg_on);
 	if (auto *p = obs_properties_get(props, kPropFgPerf)) obs_property_set_visible(p, fg_on);
 	if (auto *p = obs_properties_get(props, kPropTolerance)) obs_property_set_visible(p, fg_on && adaptive);
@@ -208,6 +212,7 @@ void FilterGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_string(settings, kPropDllPath, kDefaultDllPath);
 	obs_data_set_default_bool(settings, kPropFgEnabled, true);
 	obs_data_set_default_int(settings, kPropCadenceMode, 1);
+	obs_data_set_default_int(settings, kPropFgMultiplier, 2);
 	obs_data_set_default_int(settings, kPropTargetFpsMode, 0);
 	obs_data_set_default_int(settings, kPropTargetFps, 60);
 	obs_data_set_default_double(settings, kPropSourceFps, 23.976);
@@ -296,6 +301,8 @@ obs_properties_t *FilterGetProperties(void *data) {
 	obs_property_list_add_int(cadence, obs_module_text("CadenceAdaptive"), 1);
 	obs_property_list_add_int(cadence, obs_module_text("CadenceFixed"), 0);
 	obs_property_set_modified_callback(cadence, OnPropertiesModified);
+
+	obs_properties_add_int_slider(fg_props, kPropFgMultiplier, obs_module_text("FgMultiplier"), 2, 20, 1);
 
 	obs_property_t *target_mode = obs_properties_add_list(fg_props, kPropTargetFpsMode,
 	                                                      obs_module_text("TargetFpsMode"),
@@ -581,14 +588,22 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 			     f->bridge.LastPhaseT());
 		}
 		if ((f->rendered_frames % 60) == 1) {
-			const double effective_target_fps =
-			    (f->active_cfg.target_fps > 0.0) ? f->active_cfg.target_fps : canvas_fps;
+			char mode_buf[64];
+			if (f->active_cfg.cadence_mode == lsfg::CadenceMode::FixedCadence) {
+				std::snprintf(mode_buf, sizeof(mode_buf), "Mult=%dx | Canvas %.2f FPS",
+				              f->active_cfg.fg_multiplier, canvas_fps);
+			} else {
+				const double effective_target_fps =
+				    (f->active_cfg.target_fps > 0.0) ? f->active_cfg.target_fps : canvas_fps;
+				std::snprintf(mode_buf, sizeof(mode_buf), "Target %.2f FPS | Canvas %.2f FPS",
+				              effective_target_fps, canvas_fps);
+			}
 			char status_buf[256];
 			std::snprintf(status_buf, sizeof(status_buf),
-			              "Running (%ux%u -> %ux%u | Source frames: %llu | Target %.2f / Canvas %.2f FPS | Last t=%.2f)",
+			              "Running (%ux%u -> %ux%u | Source frames: %llu | %s | Last t=%.2f)",
 			              cx, cy, out_w, out_h,
 			              static_cast<unsigned long long>(f->bridge.AnalyzedFrames()),
-			              effective_target_fps, canvas_fps, f->bridge.LastPhaseT());
+			              mode_buf, f->bridge.LastPhaseT());
 			UpdateStatus(f, status_buf);
 		}
 	}
