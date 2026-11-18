@@ -339,6 +339,7 @@ void Bridge::ApplyGlobalSettings() {
 	const int fg_type = cfg_.fg_enabled ? 1 : 0; // 1 = LSFG3
 	const int fg_size = cfg_.fg_perf_mode ? 1 : 0;
 	const int fg_mode = (cfg_.cadence_mode == CadenceMode::AdaptiveTimestamp) ? 1 : 0;
+	const float fg_target = (cfg_.target_fps > 0.0) ? static_cast<float>(cfg_.target_fps) : 60.0f;
 
 	apply(
 	    /*scalingMode=*/1, // Custom
@@ -353,7 +354,7 @@ void Bridge::ApplyGlobalSettings() {
 	    /*frameGenerationSize=*/fg_size,
 	    /*frameGenerationMode=*/fg_mode,
 	    /*frameGenerationMultiplier=*/2.0f,
-	    /*frameGenerationTarget=*/30.0f,
+	    /*frameGenerationTarget=*/fg_target,
 	    /*frameGenerationFlowScale=*/std::clamp(cfg_.fg_flow_scale, 25, 100),
 	    /*clipCursor=*/false,
 	    /*cursorSensitivity=*/false,
@@ -514,6 +515,10 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 	}
 
 	Config normalized = cfg;
+	normalized.source_fps = std::clamp(normalized.source_fps, 1.0, 240.0);
+	normalized.target_fps = (normalized.target_fps > 0.0)
+	                            ? std::clamp(normalized.target_fps, 1.0, 240.0)
+	                            : 0.0;
 	normalized.fg_flow_scale = std::clamp(normalized.fg_flow_scale, 25, 100);
 	normalized.sharpness = std::clamp(normalized.sharpness, 1, 10);
 	normalized.scale_factor = std::clamp(normalized.scale_factor, 1.0f, 4.0f);
@@ -540,6 +545,8 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 	cadence_phase_ = 0.0;
 	elapsed_since_new_frame_ = 0.0;
 	smoothed_src_interval_ = 1.0 / std::max(1.0, cfg_.source_fps);
+	target_frame_accum_ = 0.0;
+	new_source_since_last_render_ = false;
 	last_phase_t_ = 1.0f;
 	last_probe_nonzero_pixels_ = 0;
 
@@ -568,11 +575,17 @@ bool Bridge::Configure(ID3D11Device *device, ID3D11DeviceContext *context, uint3
 }
 
 void Bridge::UpdateDynamicConfig(const Config &cfg) {
+	const double norm_target = (cfg.target_fps > 0.0) ? std::clamp(cfg.target_fps, 1.0, 240.0) : 0.0;
 	const bool mode_changed = (cfg_.cadence_mode != cfg.cadence_mode);
+	const bool target_changed = (std::abs(cfg_.target_fps - norm_target) >= 1e-4);
 	cfg_.cadence_mode = cfg.cadence_mode;
 	cfg_.source_fps = std::clamp(cfg.source_fps, 1.0, 240.0);
+	cfg_.target_fps = norm_target;
 	cfg_.timestamp_tolerance = std::clamp(cfg.timestamp_tolerance, 0.01f, 0.50f);
-	if (mode_changed && fn_apply_settings_) {
+	if (target_changed) {
+		target_frame_accum_ = 0.0;
+	}
+	if ((mode_changed || target_changed) && fn_apply_settings_) {
 		ApplyGlobalSettings();
 	}
 }
@@ -699,12 +712,14 @@ bool Bridge::RenderAtPhase(float t, ID3D11Texture2D **out_tex) {
 	}
 
 	if (borrowed_fg_tex) {
-		*out_tex = borrowed_fg_tex;
+		context_->CopyResource(output_tex_, borrowed_fg_tex);
+		*out_tex = output_tex_;
 		return true;
 	}
 
 	if (active_srv == input_copy_srv_) {
-		*out_tex = input_copy_tex_;
+		context_->CopyResource(output_tex_, input_copy_tex_);
+		*out_tex = output_tex_;
 		return true;
 	}
 
@@ -723,7 +738,8 @@ bool Bridge::RenderAtPhase(float t, ID3D11Texture2D **out_tex) {
 		res->Release();
 	}
 
-	*out_tex = input_copy_tex_;
+	context_->CopyResource(output_tex_, input_copy_tex_);
+	*out_tex = output_tex_;
 	return true;
 }
 
@@ -746,6 +762,7 @@ bool Bridge::ProcessTick(ID3D11Texture2D *src_tex, float dt_seconds, double canv
 	const double safe_dt =
 	    (dt_seconds > 0.0001f && dt_seconds < 0.25f) ? static_cast<double>(dt_seconds)
 	                                                 : (1.0 / safe_canvas_fps);
+	const double effective_target_fps = (cfg_.target_fps > 0.0) ? cfg_.target_fps : safe_canvas_fps;
 
 	const bool is_new = DetectNewSourceFrame(src_tex);
 	if (is_new) {
@@ -755,18 +772,31 @@ bool Bridge::ProcessTick(ID3D11Texture2D *src_tex, float dt_seconds, double canv
 		elapsed_since_new_frame_ = 0.0;
 		duplicate_streak_ = 0;
 		PushFrame(src_tex);
+		new_source_since_last_render_ = true;
 	} else {
 		elapsed_since_new_frame_ += safe_dt;
 		++duplicate_streak_;
 	}
 
+	if (effective_target_fps < safe_canvas_fps * 0.98 && analyzed_frames_ > 1) {
+		target_frame_accum_ += safe_dt * effective_target_fps;
+		if (target_frame_accum_ < 1.0) {
+			*out_tex = output_tex_;
+			return true;
+		}
+		target_frame_accum_ = std::fmod(target_frame_accum_, 1.0);
+	}
+
+	const bool step_has_new = new_source_since_last_render_;
+	new_source_since_last_render_ = false;
+
 	float phase_t = 1.0f;
 	if (cfg_.cadence_mode == CadenceMode::FixedCadence) {
-		const double ratio = std::clamp(cfg_.source_fps / safe_canvas_fps, 0.05, 1.0);
+		const double ratio = std::clamp(cfg_.source_fps / effective_target_fps, 0.05, 1.0);
 		if (analyzed_frames_ < 2) {
 			cadence_phase_ = 0.0;
 			phase_t = 1.0f;
-		} else if (is_new) {
+		} else if (step_has_new) {
 			const double next_phase = cadence_phase_ + ratio;
 			if (next_phase >= 1.0) {
 				cadence_phase_ = std::fmod(next_phase, 1.0);

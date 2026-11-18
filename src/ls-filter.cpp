@@ -21,6 +21,8 @@ constexpr const char *kPropDllPath = "dll_path";
 constexpr const char *kPropFgGroup = "fg_group";
 constexpr const char *kPropFgEnabled = "fg_enabled";
 constexpr const char *kPropCadenceMode = "cadence_mode";
+constexpr const char *kPropTargetFpsMode = "target_fps_mode";
+constexpr const char *kPropTargetFps = "target_fps";
 constexpr const char *kPropSourceFps = "source_fps";
 constexpr const char *kPropFlowScale = "fg_flow_scale";
 constexpr const char *kPropFgPerf = "fg_perf_mode";
@@ -68,6 +70,7 @@ bool ConfigsEqual(const lsfg::Config &a, const lsfg::Config &b) {
 	       a.fg_enabled == b.fg_enabled &&
 	       a.cadence_mode == b.cadence_mode &&
 	       std::abs(a.source_fps - b.source_fps) < 1e-4 &&
+	       std::abs(a.target_fps - b.target_fps) < 1e-4 &&
 	       a.fg_flow_scale == b.fg_flow_scale &&
 	       a.fg_perf_mode == b.fg_perf_mode &&
 	       std::abs(a.timestamp_tolerance - b.timestamp_tolerance) < 1e-4f &&
@@ -87,6 +90,14 @@ lsfg::Config ParseSettings(obs_data_t *settings) {
 	                       ? lsfg::CadenceMode::AdaptiveTimestamp
 	                       : lsfg::CadenceMode::FixedCadence;
 	cfg.source_fps = std::clamp(obs_data_get_double(settings, kPropSourceFps), 1.0, 240.0);
+	const long long target_mode = obs_data_get_int(settings, kPropTargetFpsMode);
+	if (target_mode == 0) {
+		cfg.target_fps = 0.0;
+	} else if (target_mode > 0) {
+		cfg.target_fps = std::clamp(static_cast<double>(target_mode), 1.0, 240.0);
+	} else {
+		cfg.target_fps = std::clamp(static_cast<double>(obs_data_get_int(settings, kPropTargetFps)), 10.0, 240.0);
+	}
 	cfg.fg_flow_scale = std::clamp(static_cast<int32_t>(obs_data_get_int(settings, kPropFlowScale)), 25, 100);
 	cfg.fg_perf_mode = obs_data_get_bool(settings, kPropFgPerf);
 	cfg.timestamp_tolerance =
@@ -151,10 +162,15 @@ void UpdateStatus(FilterData *f, const std::string &msg) {
 bool OnPropertiesModified(obs_properties_t *props, obs_property_t *, obs_data_t *settings) {
 	const bool fg_on = obs_data_get_bool(settings, kPropFgEnabled);
 	const bool adaptive = (obs_data_get_int(settings, kPropCadenceMode) == 1);
+	const long long target_mode = obs_data_get_int(settings, kPropTargetFpsMode);
 	const int st = static_cast<int>(obs_data_get_int(settings, kPropScalingType));
 	const auto scaling = static_cast<lsfg::ScalingType>(std::clamp(st, 0, 10));
 
 	if (auto *p = obs_properties_get(props, kPropCadenceMode)) obs_property_set_visible(p, fg_on);
+	if (auto *p = obs_properties_get(props, kPropTargetFpsMode)) obs_property_set_visible(p, fg_on);
+	if (auto *p = obs_properties_get(props, kPropTargetFps)) {
+		obs_property_set_visible(p, fg_on && (target_mode < 0));
+	}
 	if (auto *p = obs_properties_get(props, kPropSourceFps)) obs_property_set_visible(p, fg_on && !adaptive);
 	if (auto *p = obs_properties_get(props, kPropFlowScale)) obs_property_set_visible(p, fg_on);
 	if (auto *p = obs_properties_get(props, kPropFgPerf)) obs_property_set_visible(p, fg_on);
@@ -191,7 +207,9 @@ const char *FilterGetName(void *) {
 void FilterGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_string(settings, kPropDllPath, kDefaultDllPath);
 	obs_data_set_default_bool(settings, kPropFgEnabled, true);
-	obs_data_set_default_int(settings, kPropCadenceMode, 0);
+	obs_data_set_default_int(settings, kPropCadenceMode, 1);
+	obs_data_set_default_int(settings, kPropTargetFpsMode, 0);
+	obs_data_set_default_int(settings, kPropTargetFps, 60);
 	obs_data_set_default_double(settings, kPropSourceFps, 23.976);
 	obs_data_set_default_int(settings, kPropFlowScale, 100);
 	obs_data_set_default_bool(settings, kPropFgPerf, false);
@@ -275,9 +293,20 @@ obs_properties_t *FilterGetProperties(void *data) {
 
 	obs_property_t *cadence = obs_properties_add_list(fg_props, kPropCadenceMode, obs_module_text("CadenceMode"),
 	                                                  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(cadence, obs_module_text("CadenceFixed"), 0);
 	obs_property_list_add_int(cadence, obs_module_text("CadenceAdaptive"), 1);
+	obs_property_list_add_int(cadence, obs_module_text("CadenceFixed"), 0);
 	obs_property_set_modified_callback(cadence, OnPropertiesModified);
+
+	obs_property_t *target_mode = obs_properties_add_list(fg_props, kPropTargetFpsMode,
+	                                                      obs_module_text("TargetFpsMode"),
+	                                                      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(target_mode, obs_module_text("TargetFollowObs"), 0);
+	obs_property_list_add_int(target_mode, obs_module_text("Target30Fps"), 30);
+	obs_property_list_add_int(target_mode, obs_module_text("Target60Fps"), 60);
+	obs_property_list_add_int(target_mode, obs_module_text("TargetCustomFps"), -1);
+	obs_property_set_modified_callback(target_mode, OnPropertiesModified);
+
+	obs_properties_add_int_slider(fg_props, kPropTargetFps, obs_module_text("TargetFpsCustomValue"), 10, 240, 1);
 
 	obs_property_t *src_fps = obs_properties_add_float_slider(
 	    fg_props, kPropSourceFps, obs_module_text("SourceFps"), 10.0, 120.0, 0.001);
@@ -552,12 +581,14 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 			     f->bridge.LastPhaseT());
 		}
 		if ((f->rendered_frames % 60) == 1) {
+			const double effective_target_fps =
+			    (f->active_cfg.target_fps > 0.0) ? f->active_cfg.target_fps : canvas_fps;
 			char status_buf[256];
 			std::snprintf(status_buf, sizeof(status_buf),
-			              "Running (%ux%u -> %ux%u | Source frames: %llu | Canvas %.2f FPS | Last t=%.2f)",
+			              "Running (%ux%u -> %ux%u | Source frames: %llu | Target %.2f / Canvas %.2f FPS | Last t=%.2f)",
 			              cx, cy, out_w, out_h,
 			              static_cast<unsigned long long>(f->bridge.AnalyzedFrames()),
-			              canvas_fps, f->bridge.LastPhaseT());
+			              effective_target_fps, canvas_fps, f->bridge.LastPhaseT());
 			UpdateStatus(f, status_buf);
 		}
 	}

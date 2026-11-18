@@ -41,6 +41,7 @@ struct Config {
 	bool fg_enabled = true;
 	CadenceMode cadence_mode = CadenceMode::FixedCadence;
 	double source_fps = 24000.0 / 1001.0; // 23.976 FPS
+	double target_fps = 0.0;              // 0.0 = follow OBS canvas FPS; > 0.0 = explicit target FPS
 	int32_t fg_flow_scale = 100;          // 25 .. 100 (%)
 	bool fg_perf_mode = false;            // false = Balanced, true = Performance
 	float timestamp_tolerance = 0.05f;    // Snap threshold near 0.0 and 1.0
@@ -148,6 +149,8 @@ private:
 	double cadence_phase_ = 0.0;
 	double elapsed_since_new_frame_ = 0.0;
 	double smoothed_src_interval_ = 1.0 / (24000.0 / 1001.0);
+	double target_frame_accum_ = 0.0;
+	bool new_source_since_last_render_ = false;
 	float last_phase_t_ = 1.0f;
 	uint32_t last_probe_nonzero_pixels_ = 0;
 };
