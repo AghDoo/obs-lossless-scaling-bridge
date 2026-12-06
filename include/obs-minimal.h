@@ -368,6 +368,7 @@ obs_property_t *obs_properties_add_text(obs_properties_t *props, const char *nam
 obs_property_t *obs_properties_get(obs_properties_t *props, const char *property);
 
 size_t obs_property_list_add_int(obs_property_t *p, const char *name, long long val);
+size_t obs_property_list_add_string(obs_property_t *p, const char *name, const char *val);
 void obs_property_set_visible(obs_property_t *p, bool visible);
 void obs_property_set_modified_callback(obs_property_t *p, obs_property_modified_t modified);
 void obs_property_set_long_description(obs_property_t *p, const char *long_description);

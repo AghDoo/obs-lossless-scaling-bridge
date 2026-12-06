@@ -40,6 +40,7 @@ const std::string &GetDefaultDllPath() {
 }
 
 constexpr const char *kPropDllPath = "dll_path";
+constexpr const char *kPropComputeGpu = "compute_gpu";
 constexpr const char *kPropFgGroup = "fg_group";
 constexpr const char *kPropFgEnabled = "fg_enabled";
 constexpr const char *kPropCadenceMode = "cadence_mode";
@@ -78,6 +79,7 @@ uint32_t ComputeScaledDim(uint32_t in_dim, const lsfg::Config &cfg) {
 
 bool ConfigsRequireRebuild(const lsfg::Config &a, const lsfg::Config &b) {
 	return a.dll_path != b.dll_path ||
+	       a.compute_gpu_id != b.compute_gpu_id ||
 	       a.fg_enabled != b.fg_enabled ||
 	       a.fg_flow_scale != b.fg_flow_scale ||
 	       a.fg_perf_mode != b.fg_perf_mode ||
@@ -90,6 +92,7 @@ bool ConfigsRequireRebuild(const lsfg::Config &a, const lsfg::Config &b) {
 
 bool ConfigsEqual(const lsfg::Config &a, const lsfg::Config &b) {
 	return a.dll_path == b.dll_path &&
+	       a.compute_gpu_id == b.compute_gpu_id &&
 	       a.fg_enabled == b.fg_enabled &&
 	       a.cadence_mode == b.cadence_mode &&
 	       std::abs(a.source_fps - b.source_fps) < 1e-4 &&
@@ -109,6 +112,8 @@ lsfg::Config ParseSettings(obs_data_t *settings) {
 	lsfg::Config cfg{};
 	const char *path = obs_data_get_string(settings, kPropDllPath);
 	cfg.dll_path = (path && *path) ? Utf8ToWide(path) : Utf8ToWide(GetDefaultDllPath().c_str());
+	const char *gpu_id = obs_data_get_string(settings, kPropComputeGpu);
+	cfg.compute_gpu_id = (gpu_id && *gpu_id) ? gpu_id : "auto";
 	cfg.fg_enabled = obs_data_get_bool(settings, kPropFgEnabled);
 	cfg.cadence_mode = (obs_data_get_int(settings, kPropCadenceMode) == 1)
 	                       ? lsfg::CadenceMode::AdaptiveTimestamp
@@ -159,6 +164,8 @@ struct FilterData {
 	lsfg::Config pending_cfg{};
 	bool dirty_config = true;
 	std::string status_text = "Initializing...";
+	uint64_t obs_gpu_luid = 0;
+	std::string obs_gpu_name;
 
 	// Owned on the OBS graphics thread only
 	lsfg::Config active_cfg{};
@@ -232,6 +239,7 @@ const char *FilterGetName(void *) {
 
 void FilterGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_string(settings, kPropDllPath, GetDefaultDllPath().c_str());
+	obs_data_set_default_string(settings, kPropComputeGpu, "auto");
 	obs_data_set_default_bool(settings, kPropFgEnabled, true);
 	obs_data_set_default_int(settings, kPropCadenceMode, 1);
 	obs_data_set_default_int(settings, kPropFgMultiplier, 2);
@@ -313,6 +321,52 @@ obs_properties_t *FilterGetProperties(void *data) {
 	obs_properties_add_path(props, kPropDllPath, obs_module_text("LosslessDllPath"), OBS_PATH_FILE,
 	                        "Lossless.dll (Lossless.dll);;DLL Files (*.dll)",
 	                        GetDefaultDllPath().c_str());
+
+	uint64_t obs_luid = 0;
+	std::string obs_name;
+	std::string saved_gpu_id = "auto";
+	if (f) {
+		std::lock_guard<std::mutex> lock(f->state_mutex);
+		obs_luid = f->obs_gpu_luid;
+		obs_name = f->obs_gpu_name;
+		if (!f->pending_cfg.compute_gpu_id.empty()) {
+			saved_gpu_id = f->pending_cfg.compute_gpu_id;
+		}
+	}
+
+	obs_property_t *gpu_list = obs_properties_add_list(props, kPropComputeGpu, obs_module_text("ComputeGpu"),
+	                                                   OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(gpu_list, obs_module_text("ComputeGpuDesc"));
+	if (!obs_name.empty()) {
+		char auto_label[256];
+		std::snprintf(auto_label, sizeof(auto_label), "%s [%s]", obs_module_text("ComputeGpuAuto"), obs_name.c_str());
+		obs_property_list_add_string(gpu_list, auto_label, "auto");
+	} else {
+		obs_property_list_add_string(gpu_list, obs_module_text("ComputeGpuAuto"), "auto");
+	}
+
+	bool found_saved_gpu = (saved_gpu_id == "auto");
+	for (const auto &gpu : lsfg::EnumerateHardwareGpus()) {
+		const double vram_gb = static_cast<double>(gpu.vram_bytes) / (1024.0 * 1024.0 * 1024.0);
+		const bool is_obs = (obs_luid != 0 && gpu.luid == obs_luid);
+		char label[256];
+		if (vram_gb >= 0.1) {
+			std::snprintf(label, sizeof(label), "%s (%.1f GB)%s",
+			              gpu.name.c_str(), vram_gb, is_obs ? " [OBS]" : "");
+		} else {
+			std::snprintf(label, sizeof(label), "%s%s",
+			              gpu.name.c_str(), is_obs ? " [OBS]" : "");
+		}
+		obs_property_list_add_string(gpu_list, label, gpu.id.c_str());
+		if (gpu.id == saved_gpu_id) {
+			found_saved_gpu = true;
+		}
+	}
+	if (!found_saved_gpu) {
+		char missing_label[256];
+		std::snprintf(missing_label, sizeof(missing_label), "%s (Not found)", saved_gpu_id.c_str());
+		obs_property_list_add_string(gpu_list, missing_label, saved_gpu_id.c_str());
+	}
 
 	// Frame Generation group
 	obs_properties_t *fg_props = obs_properties_create();
@@ -473,6 +527,12 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		}
 		f->d3d_device = dev;
 		dev->GetImmediateContext(&f->d3d_ctx);
+		lsfg::GpuAdapterInfo obs_info{};
+		if (lsfg::QueryDeviceAdapterInfo(dev, obs_info)) {
+			std::lock_guard<std::mutex> lock(f->state_mutex);
+			f->obs_gpu_luid = obs_info.luid;
+			f->obs_gpu_name = obs_info.name;
+		}
 		need_rebuild = true;
 	}
 	if (!f->d3d_ctx) {
@@ -505,10 +565,13 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 		f->rendered_frames = 0;
 		f->processed_frame = false;
 
-		char status_buf[256];
+		char status_buf[320];
 		std::snprintf(status_buf, sizeof(status_buf),
-		              "Active (%ux%u -> %ux%u | FG=%s | Scale=%dx)",
+		              "Active (%ux%u -> %ux%u | GPU: %s [%s%s] | FG=%s | Scale=%dx)",
 		              cx, cy, f->bridge.OutputWidth(), f->bridge.OutputHeight(),
+		              f->bridge.ActiveGpuName().c_str(),
+		              lsfg::TransferModeName(f->bridge.ActiveTransferMode()),
+		              f->bridge.IsAsyncPipelineActive() ? " Async" : "",
 		              f->active_cfg.fg_enabled ? "LSFG 3.1" : "Off",
 		              static_cast<int>(f->active_cfg.scaling_type));
 		UpdateStatus(f, status_buf);
@@ -621,10 +684,13 @@ void FilterVideoRender(void *data, gs_effect_t *) {
 				std::snprintf(mode_buf, sizeof(mode_buf), "Target %.2f FPS | Canvas %.2f FPS",
 				              effective_target_fps, canvas_fps);
 			}
-			char status_buf[256];
+			char status_buf[320];
 			std::snprintf(status_buf, sizeof(status_buf),
-			              "Running (%ux%u -> %ux%u | Source frames: %llu | %s | Last t=%.2f)",
+			              "Running (%ux%u -> %ux%u | %s [%s%s] | Src: %llu | %s | t=%.2f)",
 			              cx, cy, out_w, out_h,
+			              f->bridge.ActiveGpuName().c_str(),
+			              lsfg::TransferModeName(f->bridge.ActiveTransferMode()),
+			              f->bridge.IsAsyncPipelineActive() ? " Async" : "",
 			              static_cast<unsigned long long>(f->bridge.AnalyzedFrames()),
 			              mode_buf, f->bridge.LastPhaseT());
 			UpdateStatus(f, status_buf);

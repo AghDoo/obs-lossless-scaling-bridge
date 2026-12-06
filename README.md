@@ -6,6 +6,10 @@ Designed so capture cards and video sources (e.g., 23.976 / 24 / 30 FPS feeds) c
 
 ## Features
 
+- **Selectable Compute GPU (Zero-Copy Same-GPU or Async Cross-GPU Offload)**
+  - Lists all hardware Direct3D 11 GPUs on the system (software/WARP adapters excluded), persisted by stable adapter ID.
+  - **Auto (Follow OBS GPU)** runs directly on OBS's active `ID3D11Device` (`Zero-Copy`, 0 extra transfer overhead).
+  - Selecting a secondary GPU offloads LSFG 3.1 and scaling onto that GPU using an **asynchronous 1-frame pipelined worker thread** so OBS's graphics thread stays non-blocking, with automatic `Cross-GPU Shared` (`OpenSharedResource1` + `IDXGIKeyedMutex`) and `Cross-GPU Staging` fallback.
 - **Headless Direct3D 11 Bridge (`Lossless.dll` v3.2.1 / LSFG 3.1)**
   - Runs Lossless Scaling's internal `LSFG3` optical flow interpolator and scaling compute shaders directly on OBS's `ID3D11Device` (`gs_get_device_obj()`).
   - Preserves OBS's D3D11 compute-shader pipeline state via an RAII state guard (`ID3D11ComputeShader`, SRVs, UAVs, samplers, constant buffers).

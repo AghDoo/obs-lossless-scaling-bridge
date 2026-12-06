@@ -1,5 +1,7 @@
 #include "lsfg-bridge.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +9,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -352,6 +355,286 @@ bool RunScalingCase(ID3D11Device *dev, ID3D11DeviceContext *ctx, const std::wstr
 	return true;
 }
 
+bool CreateDeviceOnLuid(uint64_t target_luid, ID3D11Device **out_dev, ID3D11DeviceContext **out_ctx) {
+	*out_dev = nullptr;
+	*out_ctx = nullptr;
+	IDXGIFactory1 *factory = nullptr;
+	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || !factory) {
+		return false;
+	}
+	IDXGIAdapter1 *found = nullptr;
+	IDXGIAdapter1 *adapter = nullptr;
+	for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+		if (!adapter) continue;
+		DXGI_ADAPTER_DESC1 desc{};
+		if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+			const uint64_t luid =
+			    (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+			    static_cast<uint64_t>(desc.AdapterLuid.LowPart);
+			if (luid == target_luid) {
+				found = adapter;
+				adapter = nullptr;
+				break;
+			}
+		}
+		adapter->Release();
+		adapter = nullptr;
+	}
+	factory->Release();
+	if (!found) return false;
+
+	const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+	const HRESULT hr = D3D11CreateDevice(found, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+	                                     levels, 2, D3D11_SDK_VERSION, out_dev, nullptr, out_ctx);
+	found->Release();
+	return SUCCEEDED(hr) && *out_dev && *out_ctx;
+}
+
+bool RunMultiGpuBenchmarks(const std::wstring &dll_path) {
+	const auto gpus = lsfg::EnumerateHardwareGpus();
+	std::printf("\n=== Multi-GPU Enumeration (%zu hardware GPU(s)) ===\n", gpus.size());
+	for (size_t i = 0; i < gpus.size(); ++i) {
+		const double vram_gb = static_cast<double>(gpus[i].vram_bytes) / (1024.0 * 1024.0 * 1024.0);
+		std::printf("  [%zu] %s (ID=%s, VRAM=%.2f GB)\n",
+		            i, gpus[i].name.c_str(), gpus[i].id.c_str(), vram_gb);
+	}
+	if (gpus.empty()) {
+		std::printf("FAIL: No hardware GPUs enumerated\n");
+		return false;
+	}
+
+	std::vector<uint8_t> buf;
+	bool all_ok = true;
+
+	std::printf("\n=== Multi-GPU Verification & Latency Benchmark (1080p LSFG 3.1, 30 ticks) ===\n");
+	for (const auto &host_gpu : gpus) {
+		ID3D11Device *host_dev = nullptr;
+		ID3D11DeviceContext *host_ctx = nullptr;
+		if (!CreateDeviceOnLuid(host_gpu.luid, &host_dev, &host_ctx)) {
+			std::printf("FAIL: Could not create D3D11 device on host GPU %s\n", host_gpu.name.c_str());
+			all_ok = false;
+			continue;
+		}
+
+		D3D11_QUERY_DESC qd{};
+		qd.Query = D3D11_QUERY_EVENT;
+		ID3D11Query *event_query = nullptr;
+		host_dev->CreateQuery(&qd, &event_query);
+
+		std::vector<ID3D11Texture2D *> frames(10, nullptr);
+		bool upload_ok = true;
+		for (int i = 0; i < 10; ++i) {
+			FillTestPattern(buf, 1920, 1080, 200 + i * 110, 80);
+			if (!UploadRgbaTexture(host_dev, 1920, 1080, buf, &frames[i])) {
+				upload_ok = false;
+				break;
+			}
+		}
+
+		if (!upload_ok) {
+			std::printf("FAIL: Upload test frames on host GPU %s\n", host_gpu.name.c_str());
+			for (auto *t : frames) if (t) t->Release();
+			if (event_query) event_query->Release();
+			host_ctx->Release();
+			host_dev->Release();
+			all_ok = false;
+			continue;
+		}
+
+		for (const auto &comp_gpu : gpus) {
+			const bool is_cross = (host_gpu.luid != comp_gpu.luid);
+			const int pass_count = is_cross ? 2 : 1;
+
+			for (int pass = 0; pass < pass_count; ++pass) {
+				const bool async_mode = (is_cross && pass == 1);
+
+				lsfg::Bridge bridge;
+				lsfg::Config cfg;
+				cfg.dll_path = dll_path;
+				cfg.compute_gpu_id = comp_gpu.id;
+				cfg.async_cross_gpu = async_mode;
+				cfg.fg_enabled = true;
+				cfg.cadence_mode = lsfg::CadenceMode::FixedCadence;
+				cfg.source_fps = 24000.0 / 1001.0;
+				cfg.fg_flow_scale = 100;
+				cfg.scaling_type = lsfg::ScalingType::Off;
+
+				if (!bridge.Configure(host_dev, host_ctx, 1920, 1080, cfg)) {
+					std::printf("FAIL: %s -> %s Configure failed: %s\n",
+					            host_gpu.name.c_str(), comp_gpu.name.c_str(), bridge.LastError().c_str());
+					all_ok = false;
+					continue;
+				}
+
+				auto sync_gpu = [&]() {
+					if (event_query) {
+						host_ctx->End(event_query);
+						host_ctx->Flush();
+						while (host_ctx->GetData(event_query, nullptr, 0, 0) == S_FALSE) {
+						}
+					} else {
+						host_ctx->Flush();
+					}
+				};
+
+				// Warm up 3 frames
+				ID3D11Texture2D *out_tex = nullptr;
+				bool tick_ok = true;
+				for (int w = 0; w < 3; ++w) {
+					if (!bridge.ProcessTick(frames[w], 1.0f / 60.0f, 60.0, &out_tex) || !out_tex) {
+						tick_ok = false;
+						break;
+					}
+					sync_gpu();
+					if (async_mode) {
+						std::this_thread::sleep_for(std::chrono::milliseconds(16));
+					}
+				}
+
+				double sum_ms = 0.0;
+				double min_ms = 1e9;
+				double max_ms = 0.0;
+				int frame_cursor = 3;
+				int prev_idx = 2;
+				auto next_frame_due = std::chrono::steady_clock::now();
+
+				for (int t = 0; t < 30 && tick_ok; ++t) {
+					const bool is_dup = ((t % 5) == 4);
+					int idx = prev_idx;
+					if (!is_dup) {
+						idx = frame_cursor % 10;
+						++frame_cursor;
+						prev_idx = idx;
+					}
+					const auto t0 = std::chrono::steady_clock::now();
+					if (!bridge.ProcessTick(frames[idx], 1.0f / 60.0f, 60.0, &out_tex) || !out_tex) {
+						tick_ok = false;
+						break;
+					}
+					sync_gpu();
+					const auto t1 = std::chrono::steady_clock::now();
+					const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+					sum_ms += ms;
+					min_ms = std::min(min_ms, ms);
+					max_ms = std::max(max_ms, ms);
+					if (async_mode) {
+						next_frame_due += std::chrono::microseconds(16667);
+						std::this_thread::sleep_until(next_frame_due);
+					}
+				}
+
+				if (async_mode) {
+					// Pull latest completed async output if worker finished just before final inspect
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					bridge.ProcessTick(frames[prev_idx], 1.0f / 60.0f, 60.0, &out_tex);
+					sync_gpu();
+				}
+
+				TextureStats stats{};
+				if (!tick_ok || !out_tex || !InspectTexture(host_dev, host_ctx, out_tex, stats) ||
+				    stats.width != 1920 || stats.height != 1080 || stats.non_zero_rgb_pixels < 1000 ||
+				    (async_mode && (!bridge.IsAsyncPipelineActive() || bridge.CompletedAsyncFrames() == 0))) {
+					std::printf("FAIL: %s -> %s [%s%s] tick/output invalid (%s)\n",
+					            host_gpu.name.c_str(), comp_gpu.name.c_str(),
+					            lsfg::TransferModeName(bridge.ActiveTransferMode()),
+					            async_mode ? " Async" : "",
+					            bridge.LastError().c_str());
+					bridge.Shutdown();
+					all_ok = false;
+					continue;
+				}
+
+				std::string mode_label = lsfg::TransferModeName(bridge.ActiveTransferMode());
+				if (is_cross) {
+					mode_label += async_mode ? " Async" : " Sync";
+				}
+				if (async_mode) {
+					std::printf("  %s -> %s | Mode=%-23s | HostBlock=%.2f ms/tick (min=%.2f, max=%.2f) | WorkerDone=%llu | Centroid=%.2f\n",
+					            host_gpu.name.c_str(), bridge.ActiveGpuName().c_str(),
+					            mode_label.c_str(),
+					            sum_ms / 30.0, min_ms, max_ms,
+					            static_cast<unsigned long long>(bridge.CompletedAsyncFrames()),
+					            stats.bar_centroid_x);
+				} else {
+					std::printf("  %s -> %s | Mode=%-23s | Avg=%.2f ms/tick (min=%.2f, max=%.2f) | Centroid=%.2f\n",
+					            host_gpu.name.c_str(), bridge.ActiveGpuName().c_str(),
+					            mode_label.c_str(),
+					            sum_ms / 30.0, min_ms, max_ms, stats.bar_centroid_x);
+				}
+				bridge.Shutdown();
+			}
+		}
+
+		for (auto *t : frames) if (t) t->Release();
+		if (event_query) event_query->Release();
+		host_ctx->Release();
+		host_dev->Release();
+	}
+
+	// Cross-GPU LSFG 3.1 + LS1 1.5x (2880x1620) verification when >= 2 GPUs exist
+	if (gpus.size() >= 2) {
+		ID3D11Device *host_dev = nullptr;
+		ID3D11DeviceContext *host_ctx = nullptr;
+		if (CreateDeviceOnLuid(gpus[0].luid, &host_dev, &host_ctx)) {
+			lsfg::Bridge bridge;
+			lsfg::Config cfg;
+			cfg.dll_path = dll_path;
+			cfg.compute_gpu_id = gpus[1].id;
+			cfg.fg_enabled = true;
+			cfg.cadence_mode = lsfg::CadenceMode::FixedCadence;
+			cfg.source_fps = 24000.0 / 1001.0;
+			cfg.scaling_type = lsfg::ScalingType::LS1;
+			cfg.scale_factor = 1.5f;
+
+			ID3D11Texture2D *f0 = nullptr;
+			ID3D11Texture2D *f1 = nullptr;
+			ID3D11Texture2D *f2 = nullptr;
+			FillTestPattern(buf, 1920, 1080, 320, 80);
+			UploadRgbaTexture(host_dev, 1920, 1080, buf, &f0);
+			FillTestPattern(buf, 1920, 1080, 440, 80);
+			UploadRgbaTexture(host_dev, 1920, 1080, buf, &f1);
+			FillTestPattern(buf, 1920, 1080, 560, 80);
+			UploadRgbaTexture(host_dev, 1920, 1080, buf, &f2);
+
+			ID3D11Texture2D *out_tex = nullptr;
+			bool ok = f0 && f1 && f2 && bridge.Configure(host_dev, host_ctx, 1920, 1080, cfg);
+			if (ok) {
+				ID3D11Texture2D *seq[4] = {f0, f1, f2, f2};
+				for (int i = 0; i < 4 && ok; ++i) {
+					ok = bridge.ProcessTick(seq[i], 1.0f / 30.0f, 30.0, &out_tex) && (out_tex != nullptr);
+					std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				}
+				if (ok) {
+					ok = bridge.ProcessTick(f2, 1.0f / 30.0f, 30.0, &out_tex) && (out_tex != nullptr);
+				}
+			}
+
+			TextureStats stats{};
+			if (!ok || !out_tex || !InspectTexture(host_dev, host_ctx, out_tex, stats) ||
+			    stats.width != 2880 || stats.height != 1620 || stats.non_zero_rgb_pixels < 1000 ||
+			    !bridge.IsAsyncPipelineActive() || bridge.CompletedAsyncFrames() == 0) {
+				std::printf("FAIL: Cross-GPU Async LSFG + LS1 1.5x (%s -> %s) failed: %s\n",
+				            gpus[0].name.c_str(), gpus[1].name.c_str(), bridge.LastError().c_str());
+				all_ok = false;
+			} else {
+				std::printf("PASS: Cross-GPU Async LSFG 3.1 + LS1 1.5x (%s -> %s [%s]) -> %ux%u, centroid=%.2f\n",
+				            gpus[0].name.c_str(), bridge.ActiveGpuName().c_str(),
+				            lsfg::TransferModeName(bridge.ActiveTransferMode()),
+				            stats.width, stats.height, stats.bar_centroid_x);
+			}
+
+			bridge.Shutdown();
+			if (f0) f0->Release();
+			if (f1) f1->Release();
+			if (f2) f2->Release();
+			host_ctx->Release();
+			host_dev->Release();
+		}
+	}
+
+	return all_ok;
+}
+
 } // namespace
 
 int main() {
@@ -389,6 +672,7 @@ int main() {
 	all_ok = RunScalingCase(dev, ctx, dll_path, "LSFG 3.1 + LS1 1.5x", lsfg::ScalingType::LS1, 0, 1.5f, true) && all_ok;
 	all_ok = RunScalingCase(dev, ctx, dll_path, "AMD FSR Optimized 1.5x", lsfg::ScalingType::FSR, 1, 1.5f, false) && all_ok;
 	all_ok = RunScalingCase(dev, ctx, dll_path, "Anime4K Large 1.5x", lsfg::ScalingType::Anime4K, 2, 1.5f, false) && all_ok;
+	all_ok = RunMultiGpuBenchmarks(dll_path) && all_ok;
 
 	ctx->Release();
 	dev->Release();

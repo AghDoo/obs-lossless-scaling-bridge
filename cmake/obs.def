@@ -73,6 +73,7 @@ EXPORTS
 	obs_properties_add_text
 	obs_properties_get
 	obs_property_list_add_int
+	obs_property_list_add_string
 	obs_property_set_visible
 	obs_property_set_modified_callback
 	obs_property_set_long_description

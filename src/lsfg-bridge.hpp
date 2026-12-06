@@ -8,11 +8,37 @@
 #endif
 
 #include <d3d11.h>
+#include <dxgi.h>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lsfg {
+
+enum class TransferMode : int32_t {
+	SameGpuZeroCopy = 0,
+	CrossGpuShared = 1,
+	CrossGpuStaging = 2,
+};
+
+struct GpuAdapterInfo {
+	std::string id;
+	std::string name;
+	uint32_t vendor_id = 0;
+	uint32_t device_id = 0;
+	uint32_t subsys_id = 0;
+	uint32_t ordinal = 0;
+	uint64_t luid = 0;
+	uint64_t vram_bytes = 0;
+};
+
+std::vector<GpuAdapterInfo> EnumerateHardwareGpus();
+bool QueryDeviceAdapterInfo(ID3D11Device *device, GpuAdapterInfo &out_info);
+const char *TransferModeName(TransferMode mode);
 
 enum class ScalingType : int32_t {
 	Off = 0,
@@ -36,6 +62,8 @@ enum class CadenceMode : int32_t {
 struct Config {
 	std::wstring dll_path =
 	    L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
+	std::string compute_gpu_id = "auto"; // "auto" or "<Vendor>:<Device>:<SubSys>:<Ordinal>"
+	bool async_cross_gpu = true;         // Pipelined worker thread when using a separate compute GPU
 
 	// Frame Generation (LSFG 3.1)
 	bool fg_enabled = true;
@@ -81,27 +109,53 @@ public:
 	uint32_t OutputWidth() const { return output_width_; }
 	uint32_t OutputHeight() const { return output_height_; }
 	const std::string &LastError() const { return last_error_; }
-	uint64_t AnalyzedFrames() const { return analyzed_frames_; }
+	uint64_t AnalyzedFrames() const {
+		return worker_running_ ? worker_analyzed_frames_.load() : analyzed_frames_;
+	}
 	float LastPhaseT() const { return last_phase_t_; }
 	uint32_t LastProbeNonZeroPixels() const { return last_probe_nonzero_pixels_; }
+	const std::string &ActiveGpuName() const { return compute_gpu_name_; }
+	TransferMode ActiveTransferMode() const { return transfer_mode_; }
+	bool IsAsyncPipelineActive() const { return worker_running_; }
+	uint64_t CompletedAsyncFrames() const { return completed_async_frames_.load(); }
 
 private:
 	struct D3D11StateGuard;
 
 	bool LoadLosslessDll(const std::wstring &path);
 	void UnloadLosslessDll();
+	bool SelectComputeDevice();
+	void ReleaseComputeDevice();
 	bool QueryVendorId();
 	bool CreateD3D11Resources();
 	void DestroyD3D11Resources();
+	bool CreateCrossGpuResources();
+	bool TryCreateCrossGpuSharedResources();
+	void DestroyCrossGpuResources();
+	bool UploadSourceToCompute(ID3D11Texture2D *src_tex);
+	bool DownloadComputeToObs(ID3D11Texture2D *compute_tex);
+	void StartAsyncWorker();
+	void StopAsyncWorker();
+	void AsyncWorkerLoop();
+	bool ExecuteComputeTickOnWorker(bool has_new_input, int input_slot, bool fg_enabled,
+	                                float phase_t, float tolerance);
+	bool PullAsyncOutputToObs();
+	bool ProcessTickAsync(ID3D11Texture2D *src_tex, float dt_seconds, double canvas_fps,
+	                      ID3D11Texture2D **out_tex);
 	bool CreatePipelineInstances();
 	void DestroyPipelineInstances();
 	void ApplyGlobalSettings();
 	bool DetectNewSourceFrame(ID3D11Texture2D *src_tex);
 	bool RunScalingEffect(ID3D11ShaderResourceView *input_srv, ID3D11Texture2D **out_tex);
 
-	ID3D11Device *device_ = nullptr;
-	ID3D11DeviceContext *context_ = nullptr;
+	ID3D11Device *obs_device_ = nullptr;
+	ID3D11DeviceContext *obs_ctx_ = nullptr;
+	ID3D11Device *compute_device_ = nullptr;
+	ID3D11DeviceContext *compute_ctx_ = nullptr;
+	bool owns_compute_device_ = false;
 	uint32_t vendor_id_ = 0;
+	std::string compute_gpu_name_;
+	TransferMode transfer_mode_ = TransferMode::SameGpuZeroCopy;
 
 	HMODULE dll_ = nullptr;
 	std::wstring loaded_dll_path_;
@@ -133,6 +187,19 @@ private:
 	ID3D11SamplerState *point_sampler_ = nullptr;
 	ID3D11SamplerState *linear_sampler_ = nullptr;
 
+	// Cross-GPU transfer resources (only allocated when owns_compute_device_ == true)
+	ID3D11Texture2D *obs_output_tex_ = nullptr;
+	ID3D11Texture2D *in_shared_obs_tex_ = nullptr;
+	ID3D11Texture2D *in_shared_compute_tex_ = nullptr;
+	ID3D11Texture2D *out_shared_compute_tex_ = nullptr;
+	ID3D11Texture2D *out_shared_obs_tex_ = nullptr;
+	IDXGIKeyedMutex *in_mutex_obs_ = nullptr;
+	IDXGIKeyedMutex *in_mutex_compute_ = nullptr;
+	IDXGIKeyedMutex *out_mutex_compute_ = nullptr;
+	IDXGIKeyedMutex *out_mutex_obs_ = nullptr;
+	ID3D11Texture2D *in_staging_obs_tex_ = nullptr;
+	ID3D11Texture2D *out_staging_compute_tex_ = nullptr;
+
 	Config cfg_{};
 	uint32_t input_width_ = 0;
 	uint32_t input_height_ = 0;
@@ -158,6 +225,41 @@ private:
 	int32_t prev_avg_luma_ = -1;
 	float last_phase_t_ = 1.0f;
 	uint32_t last_probe_nonzero_pixels_ = 0;
+
+	// Async cross-GPU pipeline state (worker owns compute_ctx_; caller owns obs_ctx_)
+	std::thread worker_thread_;
+	bool worker_running_ = false;
+	bool worker_stop_ = false;
+	std::mutex async_mutex_;
+	std::condition_variable worker_cv_;
+	std::condition_variable host_cv_;
+
+	std::vector<uint8_t> async_in_buf_[3];
+	uint32_t async_in_row_bytes_ = 0;
+	int in_host_slot_ = 0;
+	int in_pending_slot_ = 1;
+	int in_worker_slot_ = 2;
+
+	std::vector<uint8_t> async_out_buf_[3];
+	uint32_t async_out_row_bytes_ = 0;
+	int out_host_slot_ = 0;
+	int out_ready_slot_ = 1;
+	int out_worker_slot_ = 2;
+	bool has_ready_output_ = false;
+
+	bool shared_input_ready_ = false;
+	bool shared_output_ready_ = false;
+
+	bool has_pending_job_ = false;
+	bool pending_has_new_input_ = false;
+	bool pending_fg_enabled_ = true;
+	float pending_phase_t_ = 1.0f;
+	float pending_tolerance_ = 0.05f;
+	bool pending_apply_settings_ = false;
+	bool has_ever_produced_output_ = false;
+	uint64_t submitted_source_frames_ = 0;
+	std::atomic<uint64_t> worker_analyzed_frames_{0};
+	std::atomic<uint64_t> completed_async_frames_{0};
 };
 
 } // namespace lsfg
