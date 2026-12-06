@@ -6,11 +6,35 @@
 #include <cstdlib>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <string>
 #include <vector>
 
 namespace {
 
-const wchar_t *kDllPath = L"E:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
+std::wstring ResolveDllPath() {
+	if (const wchar_t *env_path = _wgetenv(L"LOSSLESS_DLL_PATH"); env_path && *env_path) {
+		const DWORD attrs = GetFileAttributesW(env_path);
+		if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+			return env_path;
+		}
+	}
+	const wchar_t drives[] = {L'C', L'D', L'E', L'F'};
+	const wchar_t *suffixes[] = {
+	    L":\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll",
+	    L":\\SteamLibrary\\steamapps\\common\\Lossless Scaling\\Lossless.dll",
+	};
+	for (wchar_t d : drives) {
+		for (const wchar_t *suf : suffixes) {
+			std::wstring candidate(1, d);
+			candidate += suf;
+			const DWORD attrs = GetFileAttributesW(candidate.c_str());
+			if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+				return candidate;
+			}
+		}
+	}
+	return L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
+}
 
 struct TextureStats {
 	uint32_t width = 0;
@@ -137,11 +161,11 @@ bool InspectTexture(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D
 	return true;
 }
 
-bool RunLsfgOnlyTest(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
+bool RunLsfgOnlyTest(ID3D11Device *dev, ID3D11DeviceContext *ctx, const std::wstring &dll_path) {
 	std::printf("\n=== Test 1: LSFG 3.1 Headless 23.976 -> 30 FPS (1920x1080) ===\n");
 	lsfg::Bridge bridge;
 	lsfg::Config cfg;
-	cfg.dll_path = kDllPath;
+	cfg.dll_path = dll_path;
 	cfg.fg_enabled = true;
 	cfg.cadence_mode = lsfg::CadenceMode::FixedCadence;
 	cfg.source_fps = 24000.0 / 1001.0;
@@ -244,14 +268,15 @@ bool RunLsfgOnlyTest(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
 	return true;
 }
 
-bool RunScalingCase(ID3D11Device *dev, ID3D11DeviceContext *ctx, const char *label,
-                    lsfg::ScalingType scaling_type, int subtype, float scale_factor, bool with_fg) {
+bool RunScalingCase(ID3D11Device *dev, ID3D11DeviceContext *ctx, const std::wstring &dll_path,
+                    const char *label, lsfg::ScalingType scaling_type, int subtype,
+                    float scale_factor, bool with_fg) {
 	std::printf("\n=== Scaling Test (%s, FG=%s, factor=%.2fx) ===\n",
 	            label, with_fg ? "On" : "Off", scale_factor);
 
 	lsfg::Bridge bridge;
 	lsfg::Config cfg;
-	cfg.dll_path = kDllPath;
+	cfg.dll_path = dll_path;
 	cfg.fg_enabled = with_fg;
 	cfg.cadence_mode = lsfg::CadenceMode::FixedCadence;
 	cfg.source_fps = 24000.0 / 1001.0;
@@ -356,11 +381,14 @@ int main() {
 		dxgi_dev->Release();
 	}
 
+	const std::wstring dll_path = ResolveDllPath();
+	std::printf("Lossless.dll: %ls\n", dll_path.c_str());
+
 	bool all_ok = true;
-	all_ok = RunLsfgOnlyTest(dev, ctx) && all_ok;
-	all_ok = RunScalingCase(dev, ctx, "LSFG 3.1 + LS1 1.5x", lsfg::ScalingType::LS1, 0, 1.5f, true) && all_ok;
-	all_ok = RunScalingCase(dev, ctx, "AMD FSR Optimized 1.5x", lsfg::ScalingType::FSR, 1, 1.5f, false) && all_ok;
-	all_ok = RunScalingCase(dev, ctx, "Anime4K Large 1.5x", lsfg::ScalingType::Anime4K, 2, 1.5f, false) && all_ok;
+	all_ok = RunLsfgOnlyTest(dev, ctx, dll_path) && all_ok;
+	all_ok = RunScalingCase(dev, ctx, dll_path, "LSFG 3.1 + LS1 1.5x", lsfg::ScalingType::LS1, 0, 1.5f, true) && all_ok;
+	all_ok = RunScalingCase(dev, ctx, dll_path, "AMD FSR Optimized 1.5x", lsfg::ScalingType::FSR, 1, 1.5f, false) && all_ok;
+	all_ok = RunScalingCase(dev, ctx, dll_path, "Anime4K Large 1.5x", lsfg::ScalingType::Anime4K, 2, 1.5f, false) && all_ok;
 
 	ctx->Release();
 	dev->Release();

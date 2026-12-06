@@ -15,7 +15,29 @@ namespace {
 
 constexpr const char *kFilterId = "lossless_scaling_bridge_filter";
 constexpr const char *kDefaultDllPath =
-    "E:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
+    "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
+
+const std::string &GetDefaultDllPath() {
+	static const std::string resolved = []() -> std::string {
+		const char drives[] = {'C', 'D', 'E', 'F'};
+		const char *suffixes[] = {
+		    ":\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll",
+		    ":\\SteamLibrary\\steamapps\\common\\Lossless Scaling\\Lossless.dll",
+		};
+		for (char d : drives) {
+			for (const char *suf : suffixes) {
+				std::string candidate(1, d);
+				candidate += suf;
+				const DWORD attrs = GetFileAttributesA(candidate.c_str());
+				if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+					return candidate;
+				}
+			}
+		}
+		return kDefaultDllPath;
+	}();
+	return resolved;
+}
 
 constexpr const char *kPropDllPath = "dll_path";
 constexpr const char *kPropFgGroup = "fg_group";
@@ -86,7 +108,7 @@ bool ConfigsEqual(const lsfg::Config &a, const lsfg::Config &b) {
 lsfg::Config ParseSettings(obs_data_t *settings) {
 	lsfg::Config cfg{};
 	const char *path = obs_data_get_string(settings, kPropDllPath);
-	cfg.dll_path = (path && *path) ? Utf8ToWide(path) : Utf8ToWide(kDefaultDllPath);
+	cfg.dll_path = (path && *path) ? Utf8ToWide(path) : Utf8ToWide(GetDefaultDllPath().c_str());
 	cfg.fg_enabled = obs_data_get_bool(settings, kPropFgEnabled);
 	cfg.cadence_mode = (obs_data_get_int(settings, kPropCadenceMode) == 1)
 	                       ? lsfg::CadenceMode::AdaptiveTimestamp
@@ -209,7 +231,7 @@ const char *FilterGetName(void *) {
 }
 
 void FilterGetDefaults(obs_data_t *settings) {
-	obs_data_set_default_string(settings, kPropDllPath, kDefaultDllPath);
+	obs_data_set_default_string(settings, kPropDllPath, GetDefaultDllPath().c_str());
 	obs_data_set_default_bool(settings, kPropFgEnabled, true);
 	obs_data_set_default_int(settings, kPropCadenceMode, 1);
 	obs_data_set_default_int(settings, kPropFgMultiplier, 2);
@@ -289,7 +311,8 @@ obs_properties_t *FilterGetProperties(void *data) {
 	obs_properties_t *props = obs_properties_create();
 
 	obs_properties_add_path(props, kPropDllPath, obs_module_text("LosslessDllPath"), OBS_PATH_FILE,
-	                        "Lossless.dll (Lossless.dll);;DLL Files (*.dll)", kDefaultDllPath);
+	                        "Lossless.dll (Lossless.dll);;DLL Files (*.dll)",
+	                        GetDefaultDllPath().c_str());
 
 	// Frame Generation group
 	obs_properties_t *fg_props = obs_properties_create();

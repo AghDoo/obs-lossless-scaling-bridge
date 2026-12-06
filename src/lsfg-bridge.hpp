@@ -35,7 +35,7 @@ enum class CadenceMode : int32_t {
 
 struct Config {
 	std::wstring dll_path =
-	    L"E:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
+	    L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll";
 
 	// Frame Generation (LSFG 3.1)
 	bool fg_enabled = true;
